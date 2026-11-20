@@ -120,7 +120,7 @@ pub(crate) fn run(path: &Path, check: bool, keep_pairs: bool, keep_bam: bool) ->
     let config_path =
         fs::canonicalize(path).with_context(|| format!("open configuration {}", path.display()))?;
     let base = config_path.parent().context("config parent")?;
-    let mut c: Config = serde_yaml::from_reader(File::open(&config_path)?)
+    let mut c: Config = serde_saphyr::from_reader(File::open(&config_path)?)
         .with_context(|| format!("parse configuration {}", config_path.display()))?;
     c.keep_pairs |= keep_pairs;
     c.keep_bam |= keep_bam;
@@ -176,7 +176,7 @@ pub(crate) fn run_config(
     )?;
     layout.create_dirs(c.keep_bam)?;
     let outcome = (|| -> Result<()> {
-        serde_yaml::to_writer(File::create(layout.config_resolved())?, &c)?;
+        serde_saphyr::to_io_writer(&mut File::create(layout.config_resolved())?, &c)?;
         log(&layout.logs(), "pipeline_start", started)?;
         let work = tempfile::Builder::new()
             .prefix("rust-hic-")

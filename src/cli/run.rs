@@ -148,14 +148,14 @@ enum Layout {
 fn probe_layout(path: &Path) -> Result<Layout> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read configuration {}", path.display()))?;
-    let probe: LayoutProbe = serde_yaml::from_str(&text)
+    let probe: LayoutProbe = serde_saphyr::from_str(&text)
         .with_context(|| format!("parse configuration {}", path.display()))?;
     match probe.sequencing_layout.as_deref().unwrap_or("bulk") {
         "bulk" => Ok(Layout::Bulk),
         "droplet_three_read" | "droplet" | "three_read" | "two_read" => Ok(Layout::Droplet),
-        other => bail!(
-            "sequencing_layout must be bulk, droplet_three_read or two_read, got {other:?}"
-        ),
+        other => {
+            bail!("sequencing_layout must be bulk, droplet_three_read or two_read, got {other:?}")
+        }
     }
 }
 

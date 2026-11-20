@@ -66,7 +66,10 @@ pub(crate) struct DropletConfig {
     #[serde(default = "two")]
     pub fastp_threads: usize,
     /// Decompression threads for reading the R1/R3 FASTQ streams.
-    #[serde(default = "default_fastq_reader_threads", alias = "fastq_reader_threads")]
+    #[serde(
+        default = "default_fastq_reader_threads",
+        alias = "fastq_reader_threads"
+    )]
     pub fastq_reader_threads: u32,
     /// Target compressed chunk size accepted by the FASTQ indexer.
     #[serde(default = "default_chunk_size")]
@@ -89,11 +92,7 @@ pub(crate) struct DropletConfig {
     /// How cell barcodes are attached: `fused` stamps them during parsing,
     /// `post` aligns first and joins afterwards, `none` has no barcode read.
     /// `cb_join` remains accepted as an alias for existing configs.
-    #[serde(
-        default,
-        alias = "cb_join",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "cb_join", skip_serializing_if = "Option::is_none")]
     pub cell_barcode_process_mode: Option<String>,
     /// In `post` mode, run the barcode preprocessing concurrently with alignment.
     #[serde(default, alias = "prepass_overlap")]
@@ -166,24 +165,13 @@ impl Default for BarcodeConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AdditionalTrimming {
     pub read1_five_prime_bases: usize,
     pub read2_five_prime_bases: usize,
     pub read1_three_prime_bases: usize,
     pub read2_three_prime_bases: usize,
-}
-
-impl Default for AdditionalTrimming {
-    fn default() -> Self {
-        Self {
-            read1_five_prime_bases: 0,
-            read2_five_prime_bases: 0,
-            read1_three_prime_bases: 0,
-            read2_three_prime_bases: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -253,38 +241,19 @@ pub(crate) struct LinkerRegion {
     pub maximum_mismatches: usize,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct BarcodeStructure {
     pub order: Vec<String>,
     pub separator: String,
 }
 
-impl Default for BarcodeStructure {
-    fn default() -> Self {
-        Self {
-            order: Vec::new(),
-            separator: String::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct UniqueMoleculeIdentifier {
     pub enabled: bool,
     pub first_base: usize,
     pub last_base: usize,
-}
-
-impl Default for UniqueMoleculeIdentifier {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            first_base: 0,
-            last_base: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -451,7 +420,7 @@ impl DropletConfig {
             .parent()
             .context("configuration has no parent directory")?
             .to_path_buf();
-        let mut c: Self = serde_yaml::from_reader(
+        let mut c: Self = serde_saphyr::from_reader(
             File::open(&path).with_context(|| format!("open {}", path.display()))?,
         )
         .with_context(|| format!("parse {}", path.display()))?;
@@ -474,8 +443,7 @@ impl DropletConfig {
         }
         if let Some(cell) = c.cell_barcode.as_mut() {
             for round in &mut cell.barcode_rounds {
-                round.whitelist_file =
-                    resolve(&base, std::mem::take(&mut round.whitelist_file));
+                round.whitelist_file = resolve(&base, std::mem::take(&mut round.whitelist_file));
             }
             if let Some(path) = cell.valid_barcode_pairs_file.as_mut() {
                 *path = resolve(&base, std::mem::take(path));
@@ -516,12 +484,12 @@ impl DropletConfig {
         }
         match self.sequencing_layout.as_str() {
             "droplet_three_read" | "droplet" | "three_read" | "two_read" => {}
-            "bulk" => bail!(
-                "sequencing_layout: bulk belongs to the bulk pipeline; use `rust-hic run`"
-            ),
-            other => bail!(
-                "sequencing_layout must be droplet_three_read or two_read, got {other:?}"
-            ),
+            "bulk" => {
+                bail!("sequencing_layout: bulk belongs to the bulk pipeline; use `rust-hic run`")
+            }
+            other => {
+                bail!("sequencing_layout must be droplet_three_read or two_read, got {other:?}")
+            }
         }
         if self.is_two_read() {
             // The legacy single-barcode fields are ignored for two-read.
@@ -537,9 +505,7 @@ impl DropletConfig {
             }
             match self.barcode.orientation.as_str() {
                 "rc" | "forward" | "auto" => {}
-                other => bail!(
-                    "barcode.orientation must be rc, forward or auto, got {other:?}"
-                ),
+                other => bail!("barcode.orientation must be rc, forward or auto, got {other:?}"),
             }
         }
         if self.fastq_reader_threads == 0 || self.fastq_reader_threads > 16 {
@@ -547,9 +513,7 @@ impl DropletConfig {
         }
         if self.is_two_read() {
             if self.cell_barcode_process_mode.is_some() {
-                bail!(
-                    "cell_barcode_process_mode is not supported with sequencing_layout: two_read"
-                )
+                bail!("cell_barcode_process_mode is not supported with sequencing_layout: two_read")
             }
             if self.barcode_preprocessing_overlap {
                 bail!(
@@ -559,9 +523,9 @@ impl DropletConfig {
         } else {
             match self.barcode_mode() {
                 "fused" | "post" | "none" => {}
-                other => bail!(
-                    "cell_barcode_process_mode must be fused, post or none, got {other:?}"
-                ),
+                other => {
+                    bail!("cell_barcode_process_mode must be fused, post or none, got {other:?}")
+                }
             }
         }
         match self.aligner.as_str() {
@@ -682,9 +646,9 @@ impl DropletConfig {
         }
         match cell.barcode_orientation.as_str() {
             "forward" | "rc" | "reverse_complement" | "auto" => {}
-            other => bail!(
-                "cell_barcode.barcode_orientation must be forward, rc or auto, got {other:?}"
-            ),
+            other => {
+                bail!("cell_barcode.barcode_orientation must be forward, rc or auto, got {other:?}")
+            }
         }
         let mut names = HashSet::new();
         for round in &cell.barcode_rounds {
@@ -769,10 +733,7 @@ impl DropletConfig {
         }
         for linker in &cell.linker_regions {
             if linker.first_base == 0 || linker.last_base < linker.first_base {
-                bail!(
-                    "linker {} has invalid 1-based range",
-                    linker.region_name
-                )
+                bail!("linker {} has invalid 1-based range", linker.region_name)
             }
             let len = linker.last_base - linker.first_base + 1;
             if let Some(expected) = &linker.expected_sequence {
@@ -787,7 +748,10 @@ impl DropletConfig {
                     .bytes()
                     .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'N'))
                 {
-                    bail!("linker {} expected_sequence must be ACGTN", linker.region_name)
+                    bail!(
+                        "linker {} expected_sequence must be ACGTN",
+                        linker.region_name
+                    )
                 }
             }
             if linker.maximum_mismatches > len {

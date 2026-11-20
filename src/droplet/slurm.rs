@@ -8,8 +8,8 @@ use super::{barcode, config::DropletConfig, index::IndexManifest, run};
 use crate::{
     cli::run::SlurmOptions,
     workflow::slurm::{
-        cancel_submitted, clear_failure, now_ms, record_failure, release_array,
-        sbatch_named, validate_extra_args, write_json, write_task_script, Jobs, SCHEMA,
+        cancel_submitted, clear_failure, now_ms, record_failure, release_array, sbatch_named,
+        validate_extra_args, write_json, write_task_script, Jobs, SCHEMA,
     },
 };
 use anyhow::{bail, Context, Result};
@@ -67,9 +67,7 @@ fn job_cpus(c: &DropletConfig, args: &SlurmOptions) -> (usize, usize, usize) {
     let prepare = args
         .index_cpus
         .unwrap_or_else(|| {
-            (c.barcode.matcher_threads as usize
-                + c.barcode.matcher_threads.min(4) as usize
-                + 2)
+            (c.barcode.matcher_threads as usize + c.barcode.matcher_threads.min(4) as usize + 2)
                 .max(8)
         })
         .max(1);
@@ -169,7 +167,7 @@ pub(crate) fn submit(
         work: work.clone(),
         config: c,
     };
-    serde_yaml::to_writer(File::create(&plan_path)?, &plan)?;
+    serde_saphyr::to_io_writer(&mut File::create(&plan_path)?, &plan)?;
     fs::write(out.join("work-dir.txt"), format!("{}\n", work.display()))?;
 
     if plan.config.barcode_mode() == "post" {
@@ -296,9 +294,7 @@ pub(crate) fn submit(
                 finish_cpus,
                 finish_mem,
                 args.finish_time.as_deref().unwrap_or(time),
-                Some(&format!(
-                    "afterok:{preprocessing_id},afterany:{array_id}"
-                )),
+                Some(&format!("afterok:{preprocessing_id},afterany:{array_id}")),
                 None,
                 &work.join("finish.sh"),
                 true,
@@ -366,7 +362,8 @@ pub(crate) fn submit(
             let _ = cancel_submitted(&submitted);
         }
         record_failure(&out, "submission", &e);
-        return Err(e).with_context(|| format!("Slurm submission failed; inspect {}", out.display()));
+        return Err(e)
+            .with_context(|| format!("Slurm submission failed; inspect {}", out.display()));
     }
 
     println!(
@@ -386,7 +383,7 @@ pub(crate) fn submit(
 
 /// Worker entry point invoked inside the Slurm allocation.
 pub(crate) fn task(phase: &str, plan_path: &Path, chunk: Option<usize>) -> Result<()> {
-    let plan: SlurmPlan = serde_yaml::from_reader(
+    let plan: SlurmPlan = serde_saphyr::from_reader(
         File::open(plan_path).with_context(|| format!("open {}", plan_path.display()))?,
     )
     .with_context(|| format!("parse {}", plan_path.display()))?;
@@ -530,9 +527,8 @@ fn finish(plan: &SlurmPlan) -> Result<()> {
             .join(format!("{chunk:04}"))
             .join("complete.json");
         let marker: ChunkMarker = match File::open(&path) {
-            Ok(file) => {
-                serde_json::from_reader(file).with_context(|| format!("parse {}", path.display()))?
-            }
+            Ok(file) => serde_json::from_reader(file)
+                .with_context(|| format!("parse {}", path.display()))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing.push(chunk);
                 continue;

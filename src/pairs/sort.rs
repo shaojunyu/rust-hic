@@ -54,7 +54,7 @@ fn canonical_rank(name: &str) -> (u8, u32, u32) {
                 "" => 0,
                 "L" => 1,
                 "R" => 2,
-                suffix => 3 + u32::from(suffix.as_bytes()[0]),
+                _ => return (6, 0, 0),
             };
             (0, number, sub)
         }
@@ -66,10 +66,22 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut right = b.as_bytes();
     while !left.is_empty() && !right.is_empty() {
         if left[0].is_ascii_digit() && right[0].is_ascii_digit() {
-            let left_end = left.iter().position(|c| !c.is_ascii_digit()).unwrap_or(left.len());
-            let right_end = right.iter().position(|c| !c.is_ascii_digit()).unwrap_or(right.len());
-            let left_number: u128 = std::str::from_utf8(&left[..left_end]).unwrap_or("0").parse().unwrap_or(0);
-            let right_number: u128 = std::str::from_utf8(&right[..right_end]).unwrap_or("0").parse().unwrap_or(0);
+            let left_end = left
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(left.len());
+            let right_end = right
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(right.len());
+            let left_number: u128 = std::str::from_utf8(&left[..left_end])
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            let right_number: u128 = std::str::from_utf8(&right[..right_end])
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
             match left_number.cmp(&right_number) {
                 std::cmp::Ordering::Equal => {}
                 other => return other,
@@ -86,27 +98,6 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     left.len().cmp(&right.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{canonical_rank, natural_cmp};
-
-    #[test]
-    fn chromosome_order_is_natural() {
-        assert!(canonical_rank("chr2") < canonical_rank("chr10"));
-        assert!(canonical_rank("chr10") < canonical_rank("chrX"));
-        assert!(canonical_rank("chrX") < canonical_rank("chrM"));
-        // Drosophila melanogaster arms.
-        assert!(canonical_rank("chr2L") < canonical_rank("chr2R"));
-        assert!(canonical_rank("chr2R") < canonical_rank("chr3L"));
-        assert!(canonical_rank("chr3R") < canonical_rank("chr4"));
-        assert!(canonical_rank("chr4") < canonical_rank("chrX"));
-        assert_eq!(
-            natural_cmp("chr2_random", "chr10_random"),
-            std::cmp::Ordering::Less
-        );
-    }
 }
 
 fn run() -> Result<()> {
@@ -364,4 +355,26 @@ fn run() -> Result<()> {
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonical_rank, natural_cmp};
+
+    #[test]
+    fn chromosome_order_is_natural() {
+        assert!(canonical_rank("chr2") < canonical_rank("chr10"));
+        assert!(canonical_rank("chr10") < canonical_rank("chrX"));
+        assert!(canonical_rank("chrX") < canonical_rank("chrM"));
+        assert!(canonical_rank("chrM") < canonical_rank("chr14_GL000009v2_random"));
+        // Drosophila melanogaster arms.
+        assert!(canonical_rank("chr2L") < canonical_rank("chr2R"));
+        assert!(canonical_rank("chr2R") < canonical_rank("chr3L"));
+        assert!(canonical_rank("chr3R") < canonical_rank("chr4"));
+        assert!(canonical_rank("chr4") < canonical_rank("chrX"));
+        assert_eq!(
+            natural_cmp("chr2_random", "chr10_random"),
+            std::cmp::Ordering::Less
+        );
+    }
 }

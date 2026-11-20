@@ -33,7 +33,7 @@ fn load_plan(work: &Path) -> Result<(Plan, Config)> {
     if hash_file(&env::current_exe()?)? != plan.executable_sha256 {
         bail!("workflow executable changed after submission")
     }
-    let c: Config = serde_yaml::from_reader(File::open(&config_path)?)?;
+    let c: Config = serde_saphyr::from_reader(File::open(&config_path)?)?;
     if c.output_dir != plan.output || c.fastq.as_ref().and_then(|f| f.chunks) != Some(plan.chunks) {
         bail!("workflow configuration does not match its plan")
     }

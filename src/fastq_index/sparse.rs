@@ -65,10 +65,7 @@ impl SparseWriter {
         if count == 0 || count > 10_000_000 || self.window > 1_048_576 {
             return Err(io::Error::other("invalid GZIDX header"));
         }
-        self.rows = self.header[35..]
-            .chunks_exact(18)
-            .map(|x| x.try_into().unwrap())
-            .collect();
+        self.rows = self.header[35..].as_chunks::<18>().0.to_vec();
         if self.rows.len() != count {
             return Err(io::Error::other("wrong checkpoint count"));
         }

@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-const CB_TAG: [u8; 2] = [b'C', b'B'];
+const CB_TAG: [u8; 2] = *b"CB";
 
 pub(crate) struct FragmentConfig {
     pub t5_shift: u64,

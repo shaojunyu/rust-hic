@@ -62,7 +62,7 @@ pub(super) fn fingerprint(path: &Path, index: String, uncompressed_size: u64) ->
         path: path.to_string_lossy().into_owned(),
         size,
         modified_ns: meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos(),
-        edge_sha256: format!("{:x}", h.finalize()),
+        edge_sha256: h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
         index,
         uncompressed_size,
     })

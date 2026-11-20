@@ -2,7 +2,7 @@
 name = "rust-hic"
 version = "0.5.0"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.100"
 license = "MIT"
 autobins = false
 
@@ -18,23 +18,23 @@ strip = "symbols"
 [dependencies]
 anyhow = "1"
 bwa-mem3-rs = { path = "vendor/bwa-mem3-rs" }
-bwa-mem3-sys = { version = "=0.4.4", features = ["sse42"] }
-clap = { version = "4.5", features = ["derive"] }
+bwa-mem3-sys = { version = "=0.6.0", features = ["sse42"] }
+clap = { version = "4.6", features = ["derive"] }
 crc32fast = "1"
 crossbeam-channel = "0.5"
 flate2 = "1"
-hdf5 = { version = "0.12", package = "hdf5-metno", features = ["static", "zlib"] }
+hdf5 = { version = "0.15", package = "hdf5-metno", features = ["static", "zlib"] }
 hdf5-sys = { version = "0.12.5", package = "hdf5-metno-sys" }
 libc = "0.2"
 mimalloc = "0.1"
-noodles-bam = "=0.95.0"
-noodles-bgzf = "=0.51.0"
-noodles-sam = "=0.90.0"
+noodles-bam = "=0.99.0"
+noodles-bgzf = "=0.53.0"
+noodles-sam = "=0.94.0"
 rapidgzip-sys = "=1.2.1"
-rayon = "1.10"
+rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
-sha2 = "0.10"
+serde-saphyr = "2.2.0"
+sha2 = "0.11"
 shlex = "2"
 tempfile = "3"

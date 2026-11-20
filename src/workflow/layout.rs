@@ -418,7 +418,7 @@ mod tests {
     use super::*;
 
     fn config(yaml: &str) -> Config {
-        serde_yaml::from_str(yaml).expect("test configuration must parse")
+        serde_saphyr::from_str(yaml).expect("test configuration must parse")
     }
 
     fn fastq(read1: &str) -> Config {

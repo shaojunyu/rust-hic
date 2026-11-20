@@ -46,7 +46,7 @@ fn canonical_rank(name: &str) -> Option<(u8, u32, u32)> {
                 "" => 0,
                 "L" => 1,
                 "R" => 2,
-                suffix => 3 + u32::from(suffix.as_bytes()[0]),
+                _ => return None,
             };
             Some((0, number, sub))
         }
@@ -157,5 +157,6 @@ mod tests {
         assert_eq!(canonical_rank("chr4"), Some((0, 4, 0)));
         assert_eq!(canonical_rank("chrM"), Some((5, 0, 0)));
         assert_eq!(canonical_rank("chrUn_1"), None);
+        assert_eq!(canonical_rank("chr14_GL000009v2_random"), None);
     }
 }

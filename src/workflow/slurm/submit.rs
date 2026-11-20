@@ -56,10 +56,7 @@ pub(crate) fn write_task_script(
     } else {
         ""
     };
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
     writeln!(
         f,
         "#!/bin/sh\nset -eu\nexec {exe} {command} {phase} {arg}{chunk}"
@@ -230,7 +227,11 @@ pub(crate) fn sbatch_named(
     let mut cmd = Command::new("sbatch");
     // Array elements are independent chunk tasks: one node and one task each.
     // Prepare/finish may request multiple nodes for scheduler compatibility.
-    let nodes = if array.is_some() { 1 } else { args.nodes.unwrap_or(1).max(1) };
+    let nodes = if array.is_some() {
+        1
+    } else {
+        args.nodes.unwrap_or(1).max(1)
+    };
     let tasks_per_node = if array.is_some() {
         1
     } else {
@@ -335,6 +336,7 @@ pub(crate) fn cancel_submitted(jobs: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Mirrors the scheduler job configuration.
 fn sbatch(
     args: &SlurmOptions,
     stage: JobStage,
@@ -374,7 +376,7 @@ pub(crate) fn submit(
     let config_path = fs::canonicalize(config)
         .with_context(|| format!("open configuration {}", config.display()))?;
     let base = config_path.parent().context("missing config parent")?;
-    let mut c: Config = serde_yaml::from_reader(File::open(&config_path)?)
+    let mut c: Config = serde_saphyr::from_reader(File::open(&config_path)?)
         .with_context(|| format!("parse configuration {}", config_path.display()))?;
     c.keep_pairs |= keep_pairs;
     c.keep_bam |= keep_bam;
@@ -470,7 +472,7 @@ pub(crate) fn submit(
         .context("copy executable to shared workflow directory")?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
     let resolved = layout.config_resolved();
-    serde_yaml::to_writer(File::create(&resolved)?, &c)?;
+    serde_saphyr::to_io_writer(&mut File::create(&resolved)?, &c)?;
     let plan = Plan {
         schema: SCHEMA,
         run_id,

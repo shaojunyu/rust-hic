@@ -27,7 +27,11 @@ use super::{
 };
 
 fn u64_attr(group: &Group, key: &str, value: u64) -> Result<()> {
-    int_attr(group, key, i64::try_from(value).context("attribute exceeds i64")?)
+    int_attr(
+        group,
+        key,
+        i64::try_from(value).context("attribute exceeds i64")?,
+    )
 }
 
 fn group_name(cell: &str) -> String {
@@ -206,8 +210,8 @@ fn run() -> Result<()> {
 
     pixels.par_iter_mut().for_each(|v| v.par_sort_unstable());
 
-    let file = H5File::create(output)
-        .with_context(|| format!("create scool {}", output.display()))?;
+    let file =
+        H5File::create(output).with_context(|| format!("create scool {}", output.display()))?;
     let root = file.group("/")?;
     let chrom_group = root.create_group("chroms")?;
     let bin_group = root.create_group("bins")?;
@@ -271,7 +275,7 @@ fn run() -> Result<()> {
     if status < 0 {
         bail!("failed to write chromosome enum values")
     }
-    let bin_chunk = bin_start.len().max(1).min(65_536);
+    let bin_chunk = bin_start.len().clamp(1, 65_536);
     bin_group
         .new_dataset_builder()
         .with_data(&bin_start)

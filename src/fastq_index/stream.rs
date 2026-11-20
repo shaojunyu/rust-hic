@@ -107,7 +107,8 @@ impl PairedFastqReader {
     pub fn open(index: &Path, chunk: usize) -> Result<Self> {
         Ok(Self {
             paired: PairedRecords::new(
-                open_paired_readers(index, chunk, 1)?.map(|r| BufReader::with_capacity(128 * 1024, r)),
+                open_paired_readers(index, chunk, 1)?
+                    .map(|r| BufReader::with_capacity(128 * 1024, r)),
             ),
         })
     }

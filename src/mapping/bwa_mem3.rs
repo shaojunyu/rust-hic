@@ -121,8 +121,10 @@ impl RecordSink for Packed<'_> {
                 .context("invalid BAM cigar length")?;
             let cigar_bytes = body.get(start..end).context("truncated BAM cigar")?;
             let cigar: Vec<u32> = cigar_bytes
-                .chunks_exact(4)
-                .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|x| u32::from_le_bytes(*x))
                 .collect();
             let fields = AlignedFields {
                 tid,
@@ -145,7 +147,7 @@ impl RecordSink for Packed<'_> {
                 rg: None,
                 sa: None,
                 pa: None,
-                xa: None,
+                alt_hits: None,
                 hn: None,
                 meth: None,
             };

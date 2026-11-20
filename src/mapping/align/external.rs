@@ -95,8 +95,8 @@ fn chromap_bam(
         let first = &f1;
         let second = &f2;
         scope.spawn(move || {
-            let result =
-                crate::fastq_index::stream_split(index, i, [first, second], cancel_ref, 1).map(|_| ());
+            let result = crate::fastq_index::stream_split(index, i, [first, second], cancel_ref, 1)
+                .map(|_| ());
             let _ = worker.send(result);
         });
         let bam_path = dir.join("alignments.bam");

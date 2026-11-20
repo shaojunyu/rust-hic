@@ -137,7 +137,11 @@ impl Whitelist {
                     .bytes()
                     .all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
             {
-                bail!("{}:{}: invalid barcode sequence", path.display(), line_no + 1)
+                bail!(
+                    "{}:{}: invalid barcode sequence",
+                    path.display(),
+                    line_no + 1
+                )
             }
             match len {
                 None => len = Some(sequence.len()),
@@ -153,7 +157,11 @@ impl Whitelist {
             let index = entries.len();
             let key = sequence.as_bytes().to_vec();
             if by_sequence.insert(key, index).is_some() {
-                bail!("{}:{}: duplicate barcode sequence", path.display(), line_no + 1)
+                bail!(
+                    "{}:{}: duplicate barcode sequence",
+                    path.display(),
+                    line_no + 1
+                )
             }
             entries.push(Entry {
                 identifier,
@@ -369,8 +377,8 @@ impl Matcher {
             .valid_barcode_pairs_file
             .as_ref()
             .map(|path| -> Result<HashSet<String>> {
-                let text = fs::read_to_string(path)
-                    .with_context(|| format!("read {}", path.display()))?;
+                let text =
+                    fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
                 Ok(text
                     .lines()
                     .map(|line| line.trim().to_owned())
@@ -674,7 +682,7 @@ fn write_decision(
         },
     };
     let path = c.output_dir.join(ORIENTATION_FILE);
-    fs::write(&path, serde_yaml::to_string(&file)?)
+    fs::write(&path, serde_saphyr::to_string(&file)?)
         .with_context(|| format!("write {}", path.display()))
 }
 
@@ -786,8 +794,8 @@ pub(crate) fn load_orientation(c: &DropletConfig) -> Result<bool> {
     struct Body {
         chosen_orientation: String,
     }
-    let file: File = serde_yaml::from_str(&text)
-        .with_context(|| format!("parse {}", path.display()))?;
+    let file: File =
+        serde_saphyr::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
     normalize_orientation(&file.barcode_orientation_decision.chosen_orientation)
 }
 
@@ -856,7 +864,10 @@ pub(crate) fn write_qc(c: &DropletConfig, qc_dir: &Path) -> Result<()> {
         total.assignable_fraction()
     )?;
     let mut rounds = BufWriter::new(fs::File::create(qc_dir.join("barcode_round_stats.tsv"))?);
-    writeln!(rounds, "chunk\tround\ttotal\texact\tcorrected\tambiguous\tunassigned")?;
+    writeln!(
+        rounds,
+        "chunk\tround\ttotal\texact\tcorrected\tambiguous\tunassigned"
+    )?;
     for (chunk, stats) in &per_chunk {
         for (round, s) in &stats.rounds {
             let n = s.exact + s.corrected + s.ambiguous + s.unassigned;
@@ -867,8 +878,7 @@ pub(crate) fn write_qc(c: &DropletConfig, qc_dir: &Path) -> Result<()> {
             )?;
         }
     }
-    let mut linkers =
-        BufWriter::new(fs::File::create(qc_dir.join("linker_region_stats.tsv"))?);
+    let mut linkers = BufWriter::new(fs::File::create(qc_dir.join("linker_region_stats.tsv"))?);
     writeln!(linkers, "chunk\tregion\tpass\tfail")?;
     for (chunk, stats) in &per_chunk {
         for (linker, s) in &stats.linkers {

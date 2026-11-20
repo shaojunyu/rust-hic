@@ -175,7 +175,10 @@ impl Matcher {
         for (i, e) in entries.iter().enumerate() {
             part_a.entry(part_key(&e[..a])).or_default().push(i as u32);
             part_b.entry(part_key(&e[a..b])).or_default().push(i as u32);
-            part_c.entry(part_key(&e[b..len])).or_default().push(i as u32);
+            part_c
+                .entry(part_key(&e[b..len]))
+                .or_default()
+                .push(i as u32);
         }
         Self {
             whitelist,
@@ -204,10 +207,7 @@ impl Matcher {
         // A read made only of G (and N) is the classic no-barcode poly-G
         // artifact. Individual N bases are *not* poly-G: they are treated as
         // unknown bases and may still be corrected against the whitelist.
-        if bc[..self.len]
-            .iter()
-            .all(|x| matches!(x, b'G' | b'N'))
-        {
+        if bc[..self.len].iter().all(|x| matches!(x, b'G' | b'N')) {
             return Match::PolyG;
         }
         let non_acgt = bc[..self.len]
@@ -360,10 +360,7 @@ fn detect_orientation(c: &DropletConfig) -> Result<&'static str> {
         .as_deref()
         .context("barcode_read is required for the droplet barcode preprocessing")?;
     let mut reader = open_barcode_read(barcode_read, c.barcode.matcher_threads)?;
-    let (matcher_rc, matcher_fw) = (
-        Matcher::load(c, "rc")?,
-        Matcher::load(c, "forward")?,
-    );
+    let (matcher_rc, matcher_fw) = (Matcher::load(c, "rc")?, Matcher::load(c, "forward")?);
     let (mut rc, mut fw, mut seen) = (0u64, 0u64, 0u64);
     let (mut h, mut s, mut p, mut q) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     while seen < 20_000 {
@@ -460,7 +457,11 @@ fn flush_block(
     Ok(n)
 }
 
-pub(crate) fn preprocess(c: &DropletConfig, index: &IndexManifest, dir: &Path) -> Result<BarcodePreprocessing> {
+pub(crate) fn preprocess(
+    c: &DropletConfig,
+    index: &IndexManifest,
+    dir: &Path,
+) -> Result<BarcodePreprocessing> {
     let stats_path = dir.join("stats.json");
     if c.reuse_barcodes && stats_path.is_file() {
         #[derive(Deserialize)]
@@ -561,7 +562,14 @@ pub(crate) fn preprocess(c: &DropletConfig, index: &IndexManifest, dir: &Path) -
             trim_newline(&mut s);
             let name = name_of(&h);
             if chunk < starts.len() && name == starts[chunk].as_bytes() {
-                flush_block(&pool, &matcher, &mut data, &mut spans, &mut stats[chunk], &mut writer)?;
+                flush_block(
+                    &pool,
+                    &matcher,
+                    &mut data,
+                    &mut spans,
+                    &mut stats[chunk],
+                    &mut writer,
+                )?;
                 chunk += 1;
                 writer.flush()?;
                 writer = BufWriter::with_capacity(
@@ -579,7 +587,14 @@ pub(crate) fn preprocess(c: &DropletConfig, index: &IndexManifest, dir: &Path) -
             let se = data.len() as u32;
             spans.push((ns, ne, ss, se));
         }
-        let n = flush_block(&pool, &matcher, &mut data, &mut spans, &mut stats[chunk], &mut writer)?;
+        let n = flush_block(
+            &pool,
+            &matcher,
+            &mut data,
+            &mut spans,
+            &mut stats[chunk],
+            &mut writer,
+        )?;
         processed += n as u64;
         if processed >= next_report {
             let seconds = started.elapsed().as_secs_f64().max(0.001);
@@ -654,10 +669,7 @@ mod tests {
 
     fn matcher() -> Matcher {
         Matcher::from_entries(
-            vec![
-                key(b"AAAACCCCGGGGTTTT"),
-                key(b"CAAACCCCGGGGTTTT"),
-            ],
+            vec![key(b"AAAACCCCGGGGTTTT"), key(b"CAAACCCCGGGGTTTT")],
             0,
             16,
             2,
@@ -742,8 +754,7 @@ mod tests {
         let gz = dir.join("r2.fastq.gz");
         let mut out = std::fs::File::create(&gz).unwrap();
         for r in records {
-            let mut enc =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
             enc.write_all(r).unwrap();
             out.write_all(&enc.finish().unwrap()).unwrap();
         }
@@ -757,4 +768,3 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-

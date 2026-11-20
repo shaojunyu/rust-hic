@@ -135,25 +135,41 @@ pub(crate) fn validate_resolutions(resolutions: &[u64]) -> Result<()> {
     Ok(())
 }
 
+fn default_bulk_layout() -> String {
+    "bulk".into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn config_yaml_roundtrips_and_rejects_duplicate_fields() {
+        let source = include_str!("../../docs/example.minimal.config.yaml");
+        let config: Config = serde_saphyr::from_str(source).unwrap();
+        let mut encoded = Vec::new();
+        serde_saphyr::to_io_writer(&mut encoded, &config).unwrap();
+        let decoded: Config = serde_saphyr::from_reader(encoded.as_slice()).unwrap();
+        assert_eq!(
+            serde_json::to_value(config).unwrap(),
+            serde_json::to_value(decoded).unwrap()
+        );
+        let duplicate = format!("{source}\nassembly: repeated\n");
+        assert!(serde_saphyr::from_str::<Config>(&duplicate).is_err());
+    }
+
+    #[test]
     fn example_config_matches_defaults() {
-        let example: Config = serde_yaml::from_str(include_str!("../../docs/example.config.yaml"))
-            .expect("example config must parse");
+        let example: Config =
+            serde_saphyr::from_str(include_str!("../../docs/example.config.yaml"))
+                .expect("example config must parse");
         let minimal: Config =
-            serde_yaml::from_str(include_str!("../../docs/example.minimal.config.yaml"))
+            serde_saphyr::from_str(include_str!("../../docs/example.minimal.config.yaml"))
                 .expect("minimal example config must parse");
         assert_eq!(
-            serde_yaml::to_value(example).unwrap(),
-            serde_yaml::to_value(minimal).unwrap(),
+            serde_json::to_value(example).unwrap(),
+            serde_json::to_value(minimal).unwrap(),
             "example defaults diverged from the implementation"
         );
     }
-}
-
-fn default_bulk_layout() -> String {
-    "bulk".into()
 }

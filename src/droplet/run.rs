@@ -28,8 +28,7 @@ use super::{
     config::DropletConfig,
     fragments,
     index::{self, IndexManifest},
-    qc,
-    two_read,
+    qc, two_read,
 };
 
 const PAIRS_HEADER: &str =
@@ -193,7 +192,9 @@ pub(crate) fn run(
             "event=align_done elapsed_seconds={:.3}",
             align_start.elapsed().as_secs_f64()
         );
-        let status = child.wait().context("wait for barcode preprocessing child")?;
+        let status = child
+            .wait()
+            .context("wait for barcode preprocessing child")?;
         if !status.success() {
             bail!("barcode preprocessing child failed: {status}")
         }
@@ -232,7 +233,10 @@ pub(crate) fn create_dirs(c: &DropletConfig) -> Result<()> {
     ] {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    serde_yaml::to_writer(File::create(c.output_dir.join("config.resolved.yaml"))?, c)?;
+    serde_saphyr::to_io_writer(
+        &mut File::create(c.output_dir.join("config.resolved.yaml"))?,
+        c,
+    )?;
     Ok(())
 }
 
@@ -373,8 +377,10 @@ pub(crate) fn finish_pipeline(
     Ok(())
 }
 
-
-pub(crate) fn write_barcode_qc(preprocessing: &barcode::BarcodePreprocessing, qc_dir: &Path) -> Result<()> {
+pub(crate) fn write_barcode_qc(
+    preprocessing: &barcode::BarcodePreprocessing,
+    qc_dir: &Path,
+) -> Result<()> {
     let mut out = BufWriter::new(File::create(qc_dir.join("barcode_stats.tsv"))?);
     writeln!(out, "#orientation: {}", preprocessing.orientation)?;
     writeln!(
@@ -626,7 +632,11 @@ pub(crate) fn align_chunk(
         .arg("--html")
         .arg(logs.join(format!("fastp-{chunk:04}.html")));
     let mut fastp = fastp_command
-        .stdin(if two_read { Stdio::piped() } else { Stdio::null() })
+        .stdin(if two_read {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::from(File::create(
             logs.join(format!("fastp-{chunk:04}.log")),

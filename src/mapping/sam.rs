@@ -1113,7 +1113,7 @@ mod structured_tests {
                 rg: None,
                 sa: None,
                 pa: None,
-                xa: None,
+                alt_hits: None,
                 hn: None,
                 meth: None,
             };
