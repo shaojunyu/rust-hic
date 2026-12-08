@@ -18,12 +18,12 @@ use std::{
 
 const WORK_PREFIX: &str = "rust-hic-slurm-";
 
-fn shell_quote(value: &OsStr) -> Result<String> {
+pub(crate) fn shell_quote(value: &OsStr) -> Result<String> {
     let value = value.to_str().context("Slurm script paths must be UTF-8")?;
     Ok(format!("'{}'", value.replace('\'', "'\\''")))
 }
 
-fn log_pattern(path: &Path) -> Result<String> {
+pub(crate) fn log_pattern(path: &Path) -> Result<String> {
     let parent = path
         .parent()
         .context("Slurm log has no parent directory")?
@@ -40,28 +40,45 @@ fn log_pattern(path: &Path) -> Result<String> {
     Ok(format!("{parent}/{name}"))
 }
 
-fn script(work: &Path, phase: &str, array: bool) -> Result<PathBuf> {
-    let path = work.join(format!("slurm-{phase}.sh"));
-    let exe = shell_quote(work.join("rust-hic").as_os_str())?;
-    let work = shell_quote(work.as_os_str())?;
+/// Write a Slurm task wrapper that re-executes this binary for one phase.
+pub(crate) fn write_task_script(
+    path: &Path,
+    exe: &Path,
+    command: &str,
+    phase: &str,
+    arg: &Path,
+    array: bool,
+) -> Result<()> {
+    let exe = shell_quote(exe.as_os_str())?;
+    let arg = shell_quote(arg.as_os_str())?;
     let chunk = if array {
         " \"${SLURM_ARRAY_TASK_ID:?missing array task id}\""
     } else {
         ""
     };
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
     writeln!(
         f,
-        "#!/bin/sh\nset -eu\nexec {exe} slurm-task {phase} {work}{chunk}"
+        "#!/bin/sh\nset -eu\nexec {exe} {command} {phase} {arg}{chunk}"
     )?;
     f.flush()?;
+    Ok(())
+}
+
+fn script(work: &Path, phase: &str, array: bool) -> Result<PathBuf> {
+    let path = work.join(format!("slurm-{phase}.sh"));
+    write_task_script(
+        &path,
+        &work.join("rust-hic"),
+        "slurm-task",
+        phase,
+        work,
+        array,
+    )?;
     Ok(path)
 }
 
-fn validate_extra_args(args: &[String]) -> Result<()> {
+pub(crate) fn validate_extra_args(args: &[String]) -> Result<()> {
     const MANAGED: &[&str] = &[
         "--array",
         "--dependency",
@@ -192,11 +209,12 @@ impl JobStage {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // One scheduler request assembled from stage settings.
-fn sbatch(
+/// Submit one job using the bulk pipeline's scheduler conventions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sbatch_named(
     args: &SlurmOptions,
-    stage: JobStage,
-    group_id: &str,
+    name: &str,
+    description: &str,
     log: &Path,
     cpus: usize,
     mem: &str,
@@ -204,14 +222,29 @@ fn sbatch(
     dependency: Option<&str>,
     array: Option<&str>,
     script: &Path,
+    no_requeue: bool,
 ) -> Result<String> {
-    let name = stage.name(group_id);
     let mut cmd = Command::new("sbatch");
+    // Array elements are independent chunk tasks: one node and one task each.
+    // Prepare/finish may request multiple nodes for scheduler compatibility.
+    let nodes = if array.is_some() {
+        1
+    } else {
+        args.nodes.unwrap_or(1).max(1)
+    };
+    let tasks_per_node = if array.is_some() {
+        1
+    } else {
+        args.ntasks_per_node.unwrap_or(1).max(1)
+    };
     cmd.arg("--parsable")
         .arg(format!("--job-name={name}"))
-        .arg("--nodes=1")
-        .arg("--ntasks=1")
-        .arg(format!("--cpus-per-task={cpus}"))
+        .arg(format!("--nodes={nodes}"))
+        .arg(format!("--ntasks={}", nodes * tasks_per_node));
+    if tasks_per_node > 1 {
+        cmd.arg(format!("--ntasks-per-node={tasks_per_node}"));
+    }
+    cmd.arg(format!("--cpus-per-task={cpus}"))
         .arg(format!("--mem={mem}"))
         .arg(format!("--time={time}"))
         .arg("--open-mode=append")
@@ -221,6 +254,9 @@ fn sbatch(
     }
     if let Some(partition) = &args.partition {
         cmd.arg(format!("--partition={partition}"));
+    }
+    if let Some(qos) = &args.qos {
+        cmd.arg(format!("--qos={qos}"));
     }
     if let Some(dependency) = dependency {
         cmd.arg(format!("--dependency={dependency}"));
@@ -233,8 +269,8 @@ fn sbatch(
     }
     cmd.args(&args.sbatch_arg);
     // The final job writes several outputs and cannot safely resume in place.
-    // Index and map tasks can rerun using their atomic completion markers.
-    if matches!(stage, JobStage::Finish) {
+    // Index and chunk tasks can rerun using their atomic completion markers.
+    if no_requeue {
         cmd.arg("--no-requeue");
     }
     cmd.arg(script);
@@ -244,7 +280,7 @@ fn sbatch(
     if !output.status.success() {
         bail!(
             "sbatch failed for {} ({name}): {}",
-            stage.description(),
+            description,
             String::from_utf8_lossy(&output.stderr).trim()
         )
     }
@@ -256,7 +292,7 @@ fn sbatch(
     Ok(id.to_owned())
 }
 
-fn name_array_tasks(array_id: &str, group_id: &str, chunks: usize) -> Result<()> {
+pub(crate) fn name_array_tasks(array_id: &str, group_id: &str, chunks: usize) -> Result<()> {
     for chunk in 0..chunks {
         let output = Command::new("scontrol")
             .arg("update")
@@ -274,7 +310,7 @@ fn name_array_tasks(array_id: &str, group_id: &str, chunks: usize) -> Result<()>
     Ok(())
 }
 
-fn release_array(array_id: &str) -> Result<()> {
+pub(crate) fn release_array(array_id: &str) -> Result<()> {
     let output = Command::new("scontrol")
         .arg("release")
         .arg(array_id)
@@ -289,7 +325,7 @@ fn release_array(array_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn cancel_submitted(jobs: &[String]) -> Result<()> {
+pub(crate) fn cancel_submitted(jobs: &[String]) -> Result<()> {
     let output = Command::new("scancel")
         .args(jobs)
         .output()
@@ -298,6 +334,35 @@ fn cancel_submitted(jobs: &[String]) -> Result<()> {
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim())
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // Mirrors the scheduler job configuration.
+fn sbatch(
+    args: &SlurmOptions,
+    stage: JobStage,
+    group_id: &str,
+    log: &Path,
+    cpus: usize,
+    mem: &str,
+    time: &str,
+    dependency: Option<&str>,
+    array: Option<&str>,
+    script: &Path,
+) -> Result<String> {
+    let name = stage.name(group_id);
+    sbatch_named(
+        args,
+        &name,
+        stage.description(),
+        log,
+        cpus,
+        mem,
+        time,
+        dependency,
+        array,
+        script,
+        matches!(stage, JobStage::Finish),
+    )
 }
 
 pub(crate) fn submit(
@@ -311,7 +376,7 @@ pub(crate) fn submit(
     let config_path = fs::canonicalize(config)
         .with_context(|| format!("open configuration {}", config.display()))?;
     let base = config_path.parent().context("missing config parent")?;
-    let mut c: Config = serde_yaml::from_reader(File::open(&config_path)?)
+    let mut c: Config = serde_saphyr::from_reader(File::open(&config_path)?)
         .with_context(|| format!("parse configuration {}", config_path.display()))?;
     c.keep_pairs |= keep_pairs;
     c.keep_bam |= keep_bam;
@@ -407,7 +472,7 @@ pub(crate) fn submit(
         .context("copy executable to shared workflow directory")?;
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
     let resolved = layout.config_resolved();
-    serde_yaml::to_writer(File::create(&resolved)?, &c)?;
+    serde_saphyr::to_io_writer(&mut File::create(&resolved)?, &c)?;
     let plan = Plan {
         schema: SCHEMA,
         run_id,
@@ -426,8 +491,10 @@ pub(crate) fn submit(
         schema: SCHEMA,
         run_id: plan.run_id.clone(),
         group_id: Some(group_id.clone()),
+        layout: Some("bulk".into()),
         chunks,
         index: None,
+        preprocessing: None,
         alignment: None,
         finish: None,
     };

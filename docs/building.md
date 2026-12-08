@@ -13,7 +13,7 @@ For development, `cargo build --locked` uses the system toolchain and requires
 compatible native dependencies. HDF5 is built statically, while other
 system-library linkage may depend on the environment; use the release build
 below when a portable binary is needed. The checked-in Rust toolchain selects Rust
-1.90.0, also the declared minimum supported Rust version; older versions have
+1.100.0, also the declared minimum supported Rust version; older versions have
 not been tested. BWA-MEM3 is always built in; no Cargo feature is needed to
 enable it.
 

@@ -4,20 +4,14 @@ use super::*;
 pub(super) fn compact_existing(out: &Path, threads: u32) -> Result<()> {
     verify(out, threads)?;
     let m: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
-    compact_index(
-        &out.join(&m.inputs[0].index),
-        &m.boundaries
+    for (i, input) in m.inputs.iter().enumerate() {
+        let offsets = m
+            .boundaries
             .iter()
-            .map(|b| b.r1_uncompressed_offset)
-            .collect::<Vec<_>>(),
-    )?;
-    compact_index(
-        &out.join(&m.inputs[1].index),
-        &m.boundaries
-            .iter()
-            .map(|b| b.r2_uncompressed_offset)
-            .collect::<Vec<_>>(),
-    )?;
+            .map(|b| b.offset(i).context("missing boundary offset"))
+            .collect::<Result<Vec<_>>>()?;
+        compact_index(&out.join(&input.index), &offsets)?;
+    }
     verify(out, threads)
 }
 fn export_sparse(
@@ -141,6 +135,7 @@ fn find_record(
             let id = id
                 .strip_suffix(b"/1")
                 .or_else(|| id.strip_suffix(b"/2"))
+                .or_else(|| id.strip_suffix(b"/3"))
                 .unwrap_or(id);
             let off = pending[0].0;
             if id.len() > 1 && wanted.is_none_or(|w| w == id) {
@@ -195,6 +190,7 @@ fn find_record_near(
 pub(super) fn build_index(
     r1: &Path,
     r2: &Path,
+    extras: &[PathBuf],
     out: &Path,
     chunk_spec: &str,
     threads: u32,
@@ -208,8 +204,13 @@ pub(super) fn build_index(
         bail!("manifest already exists; choose a new output directory")
     }
     let start = Instant::now();
-    let before1 = fingerprint(r1, "r1.gzidx".into(), 0)?;
-    let before2 = fingerprint(r2, "r2.gzidx".into(), 0)?;
+    let before1 = fingerprint(r1, "input-001.gzidx".into(), 0)?;
+    let before2 = fingerprint(r2, "input-002.gzidx".into(), 0)?;
+    let before_extra: Vec<_> = extras
+        .iter()
+        .enumerate()
+        .map(|(i, p)| fingerprint(p, format!("input-{:03}.gzidx", i + 3), 0))
+        .collect::<Result<_>>()?;
     let chunks = if let Some(size) = chunk_spec.strip_prefix("size:") {
         let size: u64 = size.parse().context("invalid chunk size")?;
         if size == 0 {
@@ -224,25 +225,54 @@ pub(super) fn build_index(
     }
     eprintln!("building gzip recovery points backend=rapidgzip without scanning FASTQ IDs");
     let scan_started = Instant::now();
-    let ((mut ra, oa), (mut rb, ob)) = std::thread::scope(|scope| -> Result<_> {
-        let a = scope.spawn(|| build_dense(r1, threads, "R1"));
-        let b = scope.spawn(|| build_dense(r2, threads, "R2"));
-        Ok((
-            a.join()
-                .map_err(|_| anyhow::anyhow!("R1 worker panicked"))??,
-            b.join()
-                .map_err(|_| anyhow::anyhow!("R2 worker panicked"))??,
-        ))
-    })?;
+    let ((mut ra, oa), (mut rb, ob), mut extra_readers) =
+        std::thread::scope(|scope| -> Result<_> {
+            let a = scope.spawn(|| build_dense(r1, threads, "input-001"));
+            let b = scope.spawn(|| build_dense(r2, threads, "input-002"));
+            let extra: Vec<_> = extras
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    scope.spawn(move || build_dense(p, threads, &format!("input-{:03}", i + 3)))
+                })
+                .collect();
+            Ok((
+                a.join()
+                    .map_err(|_| anyhow::anyhow!("R1 worker panicked"))??,
+                b.join()
+                    .map_err(|_| anyhow::anyhow!("R2 worker panicked"))??,
+                extra
+                    .into_iter()
+                    .map(|t| {
+                        t.join()
+                            .map_err(|_| anyhow::anyhow!("extra FASTQ worker panicked"))?
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ))
+        })?;
     let scan_seconds = scan_started.elapsed().as_secs_f64();
-    let after1 = fingerprint(r1, "r1.gzidx".into(), oa)?;
-    let after2 = fingerprint(r2, "r2.gzidx".into(), ob)?;
+    let after1 = fingerprint(r1, "input-001.gzidx".into(), oa)?;
+    let after2 = fingerprint(r2, "input-002.gzidx".into(), ob)?;
     if (before1.size, before1.modified_ns, &before1.edge_sha256)
         != (after1.size, after1.modified_ns, &after1.edge_sha256)
         || (before2.size, before2.modified_ns, &before2.edge_sha256)
             != (after2.size, after2.modified_ns, &after2.edge_sha256)
     {
         bail!("input changed during indexing")
+    }
+    let mut extra_inputs = Vec::with_capacity(extras.len());
+    for (i, (p, (_, size))) in extras.iter().zip(&extra_readers).enumerate() {
+        let after = fingerprint(p, before_extra[i].index.clone(), *size)?;
+        let before = &before_extra[i];
+        if (before.size, before.modified_ns, &before.edge_sha256)
+            != (after.size, after.modified_ns, &after.edge_sha256)
+        {
+            bail!("extra FASTQ changed during indexing: {}", p.display())
+        }
+        if *size == 0 {
+            bail!("empty extra FASTQ: {}", p.display())
+        }
+        extra_inputs.push(after);
     }
     if oa == 0 || ob == 0 {
         bail!("empty FASTQ")
@@ -274,40 +304,67 @@ pub(super) fn build_index(
         last2 = Some(off2);
         boundaries.push(Boundary {
             pair: None,
-            r1_uncompressed_offset: off1,
-            r2_uncompressed_offset: off2,
+            uncompressed_offsets: vec![off1, off2],
+            checkpoints: vec![None, None],
             read_id: String::from_utf8(id)?,
-            r1_checkpoint: None,
-            r2_checkpoint: None,
         });
     }
-    if boundaries[0].r1_uncompressed_offset != 0 || boundaries[0].r2_uncompressed_offset != 0 {
+    if boundaries[0].uncompressed_offsets[0] != 0 || boundaries[0].uncompressed_offsets[1] != 0 {
         bail!("first read pair must match at start of both files")
     }
     boundaries.push(Boundary {
         pair: None,
-        r1_uncompressed_offset: oa,
-        r2_uncompressed_offset: ob,
+        uncompressed_offsets: vec![oa, ob],
+        checkpoints: vec![None, None],
         read_id: String::new(),
-        r1_checkpoint: None,
-        r2_checkpoint: None,
     });
+    // Locate the same boundary IDs in every additional input. Interior record
+    // synchronization is checked when the chunk is consumed, not here.
+    for (i, (reader, size)) in extra_readers.iter_mut().enumerate() {
+        let mut previous = None;
+        for boundary in boundaries.iter_mut().take(chunks) {
+            let predicted =
+                ((*size as u128 * boundary.uncompressed_offsets[0] as u128) / oa as u128) as u64;
+            let start = predicted.saturating_sub(window);
+            let end = (*size).min(predicted.saturating_add(window));
+            let (offset, _) = find_record_near(
+                reader,
+                start,
+                end,
+                predicted,
+                boundary.read_id.as_bytes(),
+                4 * 1024 * 1024,
+            )?
+            .with_context(|| format!("extra FASTQ {} boundary ID not found", i + 1))?;
+            if previous.is_some_and(|p| offset <= p) {
+                bail!("extra FASTQ boundary offsets not strictly increasing")
+            }
+            if previous.is_none() && offset != 0 {
+                bail!("first read must match at start of extra FASTQ {}", i + 1)
+            }
+            boundary.uncompressed_offsets.push(offset);
+            boundary.checkpoints.push(None);
+            previous = Some(offset);
+        }
+        boundaries[chunks].uncompressed_offsets.push(*size);
+        boundaries[chunks].checkpoints.push(None);
+    }
     let export_started = Instant::now();
     for (reader, path, offsets) in [
         (
             &mut ra,
-            out.join("r1.gzidx"),
+            out.join("input-001.gzidx"),
             boundaries
                 .iter()
-                .map(|b| b.r1_uncompressed_offset)
+                .map(|b| b.uncompressed_offsets[0])
                 .collect::<Vec<_>>(),
         ),
         (
             &mut rb,
-            out.join("r2.gzidx"),
+            out.join("input-002.gzidx"),
             boundaries
                 .iter()
-                .map(|b| b.r2_uncompressed_offset)
+                .map(|b| b.uncompressed_offsets[1])
                 .collect::<Vec<_>>(),
         ),
     ] {
@@ -315,14 +372,32 @@ pub(super) fn build_index(
         export_sparse(reader, &temp, &offsets)?;
         fs::rename(temp, path)?;
     }
-    let c1 = checkpoints(&out.join("r1.gzidx"))?;
-    let c2 = checkpoints(&out.join("r2.gzidx"))?;
+    for (i, (reader, _)) in extra_readers.iter_mut().enumerate() {
+        let path = out.join(&extra_inputs[i].index);
+        let temp = path.with_extension("gzidx.pending");
+        let offsets: Vec<_> = boundaries
+            .iter()
+            .map(|b| b.uncompressed_offsets[i + 2])
+            .collect();
+        export_sparse(reader, &temp, &offsets)?;
+        fs::rename(temp, &path)?;
+        let points = checkpoints(&path)?;
+        for boundary in &mut boundaries {
+            boundary.checkpoints[i + 2] = nearest(&points, boundary.uncompressed_offsets[i + 2]);
+        }
+    }
+    let c1 = checkpoints(&out.join("input-001.gzidx"))?;
+    let c2 = checkpoints(&out.join("input-002.gzidx"))?;
     let export_seconds = export_started.elapsed().as_secs_f64();
     for b in &mut boundaries {
-        b.r1_checkpoint = nearest(&c1, b.r1_uncompressed_offset);
-        b.r2_checkpoint = nearest(&c2, b.r2_uncompressed_offset);
+        b.checkpoints[0] = nearest(&c1, b.uncompressed_offsets[0]);
+        b.checkpoints[1] = nearest(&c2, b.uncompressed_offsets[1]);
     }
-    let manifest=Manifest{version:1,description:"Gzip recovery points plus approximate uncompressed-byte-proportional boundaries; only boundary IDs matched.".into(),inputs:vec![after1,after2],pairs:None,chunks,boundaries};
+    let mut inputs = vec![after1, after2];
+    inputs[0].roles.push("genomic_read_1".into());
+    inputs[1].roles.push("genomic_read_2".into());
+    inputs.extend(extra_inputs);
+    let manifest=Manifest{version:3,description:"Gzip recovery points plus approximate uncompressed-byte-proportional boundaries; only boundary IDs matched.".into(),inputs,pairs:None,chunks,boundaries};
     let tmp = out.join("manifest.json.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
     fs::rename(tmp, out.join("manifest.json"))?;

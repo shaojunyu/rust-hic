@@ -594,7 +594,7 @@ pub(crate) fn regenerate(out: &Path, destination: Option<&Path>, recompute: bool
         .get("elapsed_seconds")
         .and_then(|v| v.as_f64())
         .context("missing elapsed time in status.json")?;
-    let c: Config = serde_yaml::from_reader(File::open(out.join("config.resolved.yaml"))?)
+    let c: Config = serde_saphyr::from_reader(File::open(out.join("config.resolved.yaml"))?)
         .context("parse resolved configuration")?;
     let layout = Layout::for_existing(&out, &c)?;
 

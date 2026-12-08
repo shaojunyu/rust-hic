@@ -355,9 +355,9 @@ mod tests {
 
     #[test]
     fn index_threads_default_and_override() {
-        let default: FastqConfig = serde_yaml::from_str("read1: r1\nread2: r2\n").unwrap();
+        let default: FastqConfig = serde_saphyr::from_str("read1: r1\nread2: r2\n").unwrap();
         let overridden: FastqConfig =
-            serde_yaml::from_str("read1: r1\nread2: r2\nindex_threads_per_mate: 1\n").unwrap();
+            serde_saphyr::from_str("read1: r1\nread2: r2\nindex_threads_per_mate: 1\n").unwrap();
         assert_eq!(default.index_threads_per_mate, 8);
         assert_eq!(overridden.index_threads_per_mate, 1);
         assert_eq!(

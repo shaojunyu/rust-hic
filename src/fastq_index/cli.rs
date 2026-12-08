@@ -3,7 +3,7 @@ use super::*;
 
 fn probe(out: &Path, boundary: usize, mate: usize, count: u64) -> Result<()> {
     let m: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
-    if boundary >= m.chunks || !(1..=2).contains(&mate) {
+    if !m.validate_shape() || boundary >= m.chunks || !(1..=m.inputs.len()).contains(&mate) {
         bail!("invalid boundary or mate")
     }
     let i = &m.inputs[mate - 1];
@@ -12,11 +12,7 @@ fn probe(out: &Path, boundary: usize, mate: usize, count: u64) -> Result<()> {
         bail!("input changed")
     }
     let b = &m.boundaries[boundary];
-    let offset = if mate == 1 {
-        b.r1_uncompressed_offset
-    } else {
-        b.r2_uncompressed_offset
-    };
+    let offset = b.offset(mate - 1).context("missing boundary offset")?;
     let mut r = open_indexed_reader(i, out, offset, 1)?;
     let n = io::copy(&mut r.by_ref().take(count), &mut io::stdout().lock())?;
     if n != count {
@@ -41,6 +37,7 @@ pub(crate) fn main() -> Result<()> {
         Some("build") if (6..=8).contains(&args.len()) => build_index(
             Path::new(&args[2]),
             Path::new(&args[3]),
+            &[],
             Path::new(&args[4]),
             &args[5],
             args.get(6).map(|x| x.parse()).transpose()?.unwrap_or(1),
@@ -48,6 +45,18 @@ pub(crate) fn main() -> Result<()> {
                 .map(|x| x.parse::<u64>())
                 .transpose()?
                 .unwrap_or(128)
+                .checked_mul(1024 * 1024)
+                .context("window overflow")?,
+        ),
+        Some("build-multi") if (9..=70).contains(&args.len()) => build_index(
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+            &args[8..].iter().map(PathBuf::from).collect::<Vec<_>>(),
+            Path::new(&args[4]),
+            &args[5],
+            args[6].parse()?,
+            args[7]
+                .parse::<u64>()?
                 .checked_mul(1024 * 1024)
                 .context("window overflow")?,
         ),

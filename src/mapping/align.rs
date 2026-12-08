@@ -22,7 +22,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-fn run_index_command(
+pub(crate) fn run_index_command(
     cmd: &mut Command,
     log: &Path,
     show: bool,
@@ -79,7 +79,7 @@ pub(crate) fn validate_reusable_index(c: &FastqConfig, path: &Path) -> Result<us
             .with_context(|| format!("open FASTQ index manifest {}", manifest_path.display()))?,
     )
     .with_context(|| format!("read FASTQ index manifest {}", manifest_path.display()))?;
-    if manifest.version != 1
+    if ![1, 3].contains(&manifest.version)
         || manifest.inputs.len() != 2
         || !(1..=256).contains(&manifest.chunks)
         || c.chunks.is_some_and(|n| manifest.chunks != n)

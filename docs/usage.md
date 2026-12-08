@@ -570,6 +570,40 @@ metadata and file edges, not the complete compressed content. If
 built index does not provide a full pair count. Reusing an index avoids
 rebuilding recovery points; interior paired IDs are validated when each chunk is mapped.
 
+### Synchronized multi-input FASTQ indexes
+
+For three-read 10x data, index the genomic mates first and add the barcode
+FASTQ as an extra input:
+
+```sh
+./rust-hic index R1.fastq.gz R3.fastq.gz --extra-read R2.fastq.gz \
+  --chunk-size 2GiB -o three-read-index
+```
+
+`--extra-read` can be repeated (up to 62 extra inputs); the first two arguments
+remain the genomic mates, and extras are stored in the given order. New indexes
+use version 3 and name gzip recovery files `input-001.gzidx`, `input-002.gzidx`,
+and so on. The manifest records each source filename as `name` and its
+descriptive `roles`; offsets and checkpoints are arrays in input order. The
+index command labels the first two inputs as genomic reads and leaves extra
+input roles unspecified. A newly indexed droplet workflow also labels the
+barcode input `cell_barcode`; for two-read workflows this role is shared with
+the second genomic read. Roles describe the workflow that built the index and
+do not replace the analysis configuration. Older version 1 and 2 indexes remain
+readable. Chunk sizing remains based on the larger
+of the first two compressed inputs. The inputs must be synchronized and have
+unique normalized read IDs; `/1`, `/2`, and `/3` suffixes are normalized.
+Index construction checks boundary IDs and input fingerprints, not every record.
+The three-read workflow uses its indexed barcode input per chunk and checks all
+three record IDs and counts while streaming the genomic mates. It stops if an
+input is truncated, has extra records, or is out of sync. Its barcode sidecars
+are reusable only when their index manifest, whitelist and barcode options match.
+The droplet workflow rejects a legacy two-input index when a barcode FASTQ is
+configured; build a new multi-input index. Fingerprints use size, modification
+time, and file-edge SHA-256; they
+are not full-file checksums. Only boundary IDs are checked before the chunk is
+consumed, and no total read count is claimed by the manifest.
+
 ## Errors and retained files
 
 `run --check` reports the failing setting or input path and exits nonzero.
