@@ -577,11 +577,15 @@ impl DropletConfig {
                 .context("cell_barcode is required when sequencing_layout is two_read")?;
             self.validate_two_read(cell)?;
         } else {
+            let use_barcodes = self.barcode_mode() != "none";
             for (label, p) in [
                 ("barcode_read", &self.barcode_read),
                 ("read3", &self.read3),
                 ("whitelist", &self.whitelist),
             ] {
+                if label != "read3" && !use_barcodes {
+                    continue;
+                }
                 let p = p
                     .as_deref()
                     .with_context(|| format!("{label} is required for droplet layout"))?;

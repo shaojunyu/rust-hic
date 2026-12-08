@@ -218,6 +218,9 @@ pub(crate) struct IndexArgs {
     pub read1: PathBuf,
     /// Input read 2 gzip FASTQ.
     pub read2: PathBuf,
+    /// Additional synchronized gzip FASTQ files, in input order (repeatable).
+    #[arg(long = "extra-read")]
+    pub extra_reads: Vec<PathBuf>,
     /// Output directory; existing index files are never overwritten.
     #[arg(short, long)]
     pub output: PathBuf,

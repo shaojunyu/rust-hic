@@ -1,4 +1,4 @@
-//! Reuse the v1 paired FASTQ index for R1/R3 and read its boundaries.
+//! Build or reuse paired and multi-input FASTQ recovery indexes.
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -10,15 +10,10 @@ use std::{
 use super::config::DropletConfig;
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct Boundary {
-    pub read_id: String,
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct IndexManifest {
     pub version: u32,
     pub chunks: usize,
-    pub boundaries: Vec<Boundary>,
+    pub boundaries: Vec<serde_json::Value>,
 }
 
 impl IndexManifest {
@@ -28,17 +23,10 @@ impl IndexManifest {
             File::open(&path).with_context(|| format!("open {}", path.display()))?,
         )
         .with_context(|| format!("parse {}", path.display()))?;
-        if m.version != 1 || m.chunks == 0 || m.boundaries.len() != m.chunks + 1 {
+        if ![1, 2, 3].contains(&m.version) || m.chunks == 0 || m.boundaries.len() != m.chunks + 1 {
             bail!("unsupported FASTQ index manifest {}", path.display())
         }
         Ok(m)
-    }
-    /// Read IDs that start each chunk after the first.
-    pub(crate) fn chunk_starts(&self) -> Vec<&str> {
-        self.boundaries[1..self.chunks]
-            .iter()
-            .map(|b| b.read_id.as_str())
-            .collect()
     }
 }
 
@@ -47,6 +35,15 @@ impl IndexManifest {
 pub(crate) fn ensure_index(c: &DropletConfig, log: &Path) -> Result<PathBuf> {
     let dir = c.index();
     if dir.join("manifest.json").is_file() {
+        let mut expected = vec![c.read1.as_path(), c.mate2()?];
+        if !c.is_two_read() && c.barcode_mode() != "none" {
+            expected.push(
+                c.barcode_read
+                    .as_deref()
+                    .context("barcode FASTQ required")?,
+            );
+        }
+        crate::fastq_index::validate_index_inputs(&dir, &expected)?;
         eprintln!("event=fastq_index_reuse path={}", dir.display());
         return Ok(dir);
     }
@@ -61,7 +58,8 @@ pub(crate) fn ensure_index(c: &DropletConfig, log: &Path) -> Result<PathBuf> {
     }
     eprintln!("event=fastq_index_start path={}", dir.display());
     let exe = std::env::current_exe().context("resolve rust-hic executable")?;
-    let status = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("index")
         .arg(&c.read1)
         .arg(c.mate2()?)
@@ -72,13 +70,26 @@ pub(crate) fn ensure_index(c: &DropletConfig, log: &Path) -> Result<PathBuf> {
         .arg("--threads-per-mate")
         .arg("2")
         .arg("--search-mib")
-        .arg(c.index_search_mib.to_string())
+        .arg(c.index_search_mib.to_string());
+    if !c.is_two_read() && c.barcode_mode() != "none" {
+        command.arg("--extra-read").arg(
+            c.barcode_read
+                .as_deref()
+                .context("barcode FASTQ required")?,
+        );
+    }
+    let status = command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(File::create(log)?))
         .status()
         .context("run FASTQ indexer")?;
     if !status.success() {
         bail!("FASTQ indexer failed: {status}; inspect {}", log.display())
+    }
+    if c.is_two_read() {
+        crate::fastq_index::add_input_role(&dir, 1, "cell_barcode")?;
+    } else if c.barcode_mode() != "none" {
+        crate::fastq_index::add_input_role(&dir, 2, "cell_barcode")?;
     }
     let manifest = IndexManifest::load(&dir)?;
     eprintln!(

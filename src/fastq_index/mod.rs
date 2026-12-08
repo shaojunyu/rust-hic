@@ -6,14 +6,16 @@ use manifest::{fingerprint, Boundary, Checkpoint, Input, Manifest};
 pub(crate) mod rapidgzip;
 mod stream;
 pub(crate) use cli::main;
-pub(crate) use stream::{stream_paired, stream_split, FastqPair, PairedFastqReader};
+pub(crate) use stream::{
+    open_chunk_input, stream_paired, stream_split, FastqPair, PairedFastqReader,
+};
 mod sparse;
 use anyhow::{bail, Context, Result};
 use std::{
     env,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -46,6 +48,7 @@ fn read_record<R: BufRead>(r: &mut R, offset: &mut u64, label: &str) -> Result<O
     let id = id
         .strip_suffix(b"/1")
         .or_else(|| id.strip_suffix(b"/2"))
+        .or_else(|| id.strip_suffix(b"/3"))
         .unwrap_or(id);
     Ok(Some(id.to_vec()))
 }
@@ -174,7 +177,7 @@ fn open_indexed_reader(
 }
 pub(crate) fn verify(out: &Path, _threads: u32) -> Result<()> {
     let manifest: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
-    if manifest.inputs.len() != 2 || manifest.boundaries.len() != manifest.chunks + 1 {
+    if !manifest.validate_shape() {
         bail!("invalid manifest")
     }
     for input in &manifest.inputs {
@@ -200,12 +203,10 @@ pub(crate) fn verify(out: &Path, _threads: u32) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     for b in manifest.boundaries.iter().take(manifest.chunks) {
-        for (i, offset) in [b.r1_uncompressed_offset, b.r2_uncompressed_offset]
-            .into_iter()
-            .enumerate()
-        {
-            readers[i].seek(SeekFrom::Start(offset))?;
-            let mut buf = BufReader::new(&mut readers[i]);
+        for (i, reader) in readers.iter_mut().enumerate() {
+            let offset = b.offset(i).context("missing boundary offset")?;
+            reader.seek(SeekFrom::Start(offset))?;
+            let mut buf = BufReader::new(reader);
             let mut pos = offset;
             let id = read_record(&mut buf, &mut pos, "indexed")?
                 .context("unexpected EOF at boundary")?;
@@ -222,20 +223,50 @@ pub(crate) fn verify(out: &Path, _threads: u32) -> Result<()> {
             "verified pair={} R1={} R2={} id={}",
             b.pair
                 .map_or_else(|| "unknown".to_string(), |x| x.to_string()),
-            b.r1_uncompressed_offset,
-            b.r2_uncompressed_offset,
+            b.offset(0).context("missing first offset")?,
+            b.offset(1).context("missing second offset")?,
             b.read_id
         );
     }
     Ok(())
 }
+/// Validate input identity and every recorded boundary before reuse.
+pub(crate) fn validate_index_inputs(out: &Path, expected: &[&Path]) -> Result<()> {
+    let manifest: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
+    if !manifest.validate_shape() || manifest.inputs.len() != expected.len() {
+        bail!("FASTQ index input count or format differs from configuration")
+    }
+    for (input, path) in manifest.inputs.iter().zip(expected) {
+        if fs::canonicalize(&input.path)? != fs::canonicalize(path)? {
+            bail!("FASTQ index inputs or order differ from configuration")
+        }
+    }
+    verify(out, 1)
+}
+
+/// Record workflow-specific roles on a newly built v3 index.
+pub(crate) fn add_input_role(out: &Path, input: usize, role: &str) -> Result<()> {
+    let path = out.join("manifest.json");
+    let mut manifest: Manifest = serde_json::from_reader(File::open(&path)?)?;
+    if manifest.version != 3 || !manifest.validate_shape() {
+        bail!("cannot add a role to an invalid or legacy FASTQ index")
+    }
+    let entry = manifest
+        .inputs
+        .get_mut(input)
+        .context("FASTQ input number out of range")?;
+    if !entry.roles.iter().any(|r| r == role) {
+        entry.roles.push(role.to_owned());
+    }
+    let tmp = out.join("manifest.json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
 fn extract(out: &Path, chunk: usize, destinations: [&Path; 2], _threads: u32) -> Result<()> {
     let manifest: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
-    if manifest.version != 1
-        || manifest.inputs.len() != 2
-        || manifest.boundaries.len() != manifest.chunks + 1
-        || chunk >= manifest.chunks
-    {
+    if !manifest.validate_shape() || manifest.inputs.len() != 2 || chunk >= manifest.chunks {
         bail!("invalid manifest or chunk number")
     }
     for (i, dest) in destinations.into_iter().enumerate() {
@@ -252,11 +283,8 @@ fn extract(out: &Path, chunk: usize, destinations: [&Path; 2], _threads: u32) ->
         }
         let a = &manifest.boundaries[chunk];
         let b = &manifest.boundaries[chunk + 1];
-        let (start, end) = if i == 0 {
-            (a.r1_uncompressed_offset, b.r1_uncompressed_offset)
-        } else {
-            (a.r2_uncompressed_offset, b.r2_uncompressed_offset)
-        };
+        let start = a.offset(i).context("missing FASTQ start")?;
+        let end = b.offset(i).context("missing FASTQ end")?;
         let count = end.checked_sub(start).context("invalid boundary order")?;
         let r = open_indexed_reader(input, out, start, 1)?;
         let mut file = fs::OpenOptions::new()
@@ -280,12 +308,7 @@ fn extract(out: &Path, chunk: usize, destinations: [&Path; 2], _threads: u32) ->
 }
 fn stream_chunk(out: &Path, chunk: usize, mate: usize) -> Result<()> {
     let m: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
-    if m.version != 1
-        || m.inputs.len() != 2
-        || m.boundaries.len() != m.chunks + 1
-        || chunk >= m.chunks
-        || !(1..=2).contains(&mate)
-    {
+    if !m.validate_shape() || chunk >= m.chunks || !(1..=m.inputs.len()).contains(&mate) {
         bail!("invalid manifest, chunk or mate")
     }
     let i = &m.inputs[mate - 1];
@@ -295,11 +318,10 @@ fn stream_chunk(out: &Path, chunk: usize, mate: usize) -> Result<()> {
     }
     let a = &m.boundaries[chunk];
     let b = &m.boundaries[chunk + 1];
-    let (start, end) = if mate == 1 {
-        (a.r1_uncompressed_offset, b.r1_uncompressed_offset)
-    } else {
-        (a.r2_uncompressed_offset, b.r2_uncompressed_offset)
-    };
+    let (start, end) = (
+        a.offset(mate - 1).context("missing start")?,
+        b.offset(mate - 1).context("missing end")?,
+    );
     let count = end.checked_sub(start).context("invalid boundary order")?;
     let reader = open_indexed_reader(i, out, start, 1)?;
     let copied = io::copy(&mut reader.take(count), &mut io::stdout().lock())?;

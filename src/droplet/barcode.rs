@@ -4,7 +4,7 @@
 //! record-synchronized, the R1/R3 boundary read IDs delimit R2 chunks too.
 //! The pass writes one small `readID<TAB>CB` sidecar per chunk; chunk workers
 //! join CB to SAM records by QNAME.
-use crate::fastq_index::rapidgzip::RapidgzipReader;
+use crate::fastq_index::{open_chunk_input, rapidgzip::RapidgzipReader};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -462,6 +462,14 @@ pub(crate) fn preprocess(
     index: &IndexManifest,
     dir: &Path,
 ) -> Result<BarcodePreprocessing> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(fs::read(c.index().join("manifest.json"))?);
+    h.update(fs::read(
+        c.whitelist.as_deref().context("whitelist required")?,
+    )?);
+    h.update(serde_json::to_vec(&c.barcode)?);
+    let signature: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
     let stats_path = dir.join("stats.json");
     if c.reuse_barcodes && stats_path.is_file() {
         #[derive(Deserialize)]
@@ -476,12 +484,15 @@ pub(crate) fn preprocess(
             max_mismatch: u8,
             #[serde(default)]
             matcher_version: u32,
+            #[serde(default)]
+            input_signature: String,
         }
         let saved: Saved = serde_json::from_reader(File::open(&stats_path)?)?;
         let compatible = saved.slice_start == c.barcode.slice_start
             && saved.slice_len == c.barcode.slice_len
             && saved.max_mismatch == c.barcode.max_mismatch
-            && saved.matcher_version == MATCHER_VERSION;
+            && saved.matcher_version == MATCHER_VERSION
+            && saved.input_signature == signature;
         if compatible && saved.stats.len() == index.chunks {
             for i in 0..index.chunks {
                 if !dir.join(format!("chunk-{i:04}.tsv")).is_file() {
@@ -508,6 +519,9 @@ pub(crate) fn preprocess(
         }
     }
     fs::create_dir_all(dir)?;
+    if stats_path.exists() {
+        fs::remove_file(&stats_path)?;
+    }
     let started = Instant::now();
     let orientation = if c.barcode.orientation == "auto" {
         detect_orientation(c)?
@@ -518,17 +532,8 @@ pub(crate) fn preprocess(
     };
     let matcher = Matcher::load(c, orientation)?;
     eprintln!("event=barcode_start chunks={}", index.chunks);
-    let starts = index.chunk_starts();
-    let mut chunk = 0usize;
     let mut stats = vec![BarcodeStats::default(); index.chunks];
-    let mut writer =
-        BufWriter::with_capacity(1024 * 1024, File::create(dir.join("chunk-0000.tsv"))?);
-    let barcode_read = c
-        .barcode_read
-        .as_deref()
-        .context("barcode_read is required for the droplet barcode preprocessing")?;
     let decode_threads = c.barcode.matcher_threads.clamp(1, 4);
-    let mut reader = open_barcode_read(barcode_read, decode_threads)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(c.barcode.matcher_threads as usize)
         .build()
@@ -538,46 +543,39 @@ pub(crate) fn preprocess(
     let (mut h, mut s, mut p, mut q) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut processed: u64 = 0;
     let mut next_report: u64 = 10_000_000;
-    let mut eof = false;
-    while !eof {
-        while spans.len() < PREPASS_BLOCK {
+    for (chunk, chunk_stats) in stats.iter_mut().enumerate() {
+        let mut reader = open_chunk_input(&c.index(), chunk, 2, decode_threads)?;
+        let mut writer = BufWriter::with_capacity(
+            1024 * 1024,
+            File::create(dir.join(format!("chunk-{chunk:04}.tsv")))?,
+        );
+        loop {
             h.clear();
             s.clear();
             p.clear();
             q.clear();
             if reader.read_until(b'\n', &mut h)? == 0 {
-                eof = true;
                 break;
             }
             if reader.read_until(b'\n', &mut s)? == 0
                 || reader.read_until(b'\n', &mut p)? == 0
                 || reader.read_until(b'\n', &mut q)? == 0
             {
-                bail!("truncated R2 FASTQ record")
-            }
-            if !h.starts_with(b"@") || !p.starts_with(b"+") {
-                bail!("invalid R2 FASTQ record")
+                bail!("truncated R2 FASTQ record in chunk {chunk}")
             }
             trim_newline(&mut h);
             trim_newline(&mut s);
-            let name = name_of(&h);
-            if chunk < starts.len() && name == starts[chunk].as_bytes() {
-                flush_block(
-                    &pool,
-                    &matcher,
-                    &mut data,
-                    &mut spans,
-                    &mut stats[chunk],
-                    &mut writer,
-                )?;
-                chunk += 1;
-                writer.flush()?;
-                writer = BufWriter::with_capacity(
-                    1024 * 1024,
-                    File::create(dir.join(format!("chunk-{chunk:04}.tsv")))?,
-                );
+            trim_newline(&mut p);
+            trim_newline(&mut q);
+            if !h.starts_with(b"@") || !p.starts_with(b"+") || s.len() != q.len() {
+                bail!("invalid R2 FASTQ record in chunk {chunk}")
             }
-            // FASTQ headers start with '@'; SAM QNAMEs do not.
+            let name = name_of(&h);
+            let name = name
+                .strip_suffix(b"/1")
+                .or_else(|| name.strip_suffix(b"/2"))
+                .or_else(|| name.strip_suffix(b"/3"))
+                .unwrap_or(name);
             let qname = name.strip_prefix(b"@").unwrap_or(name);
             let ns = data.len() as u32;
             data.extend_from_slice(qname);
@@ -586,34 +584,34 @@ pub(crate) fn preprocess(
             data.extend_from_slice(&s);
             let se = data.len() as u32;
             spans.push((ns, ne, ss, se));
+            if spans.len() == PREPASS_BLOCK {
+                processed += flush_block(
+                    &pool,
+                    &matcher,
+                    &mut data,
+                    &mut spans,
+                    chunk_stats,
+                    &mut writer,
+                )? as u64;
+                if processed >= next_report {
+                    let seconds = started.elapsed().as_secs_f64().max(0.001);
+                    eprintln!("event=barcode_progress reads={processed} elapsed_s={seconds:.1} rate={:.0}/s", processed as f64 / seconds);
+                    next_report = (processed / 10_000_000 + 1) * 10_000_000;
+                }
+            }
         }
-        let n = flush_block(
+        if reader.get_ref().limit() != 0 {
+            bail!("truncated R2 FASTQ chunk {chunk}")
+        }
+        processed += flush_block(
             &pool,
             &matcher,
             &mut data,
             &mut spans,
-            &mut stats[chunk],
+            chunk_stats,
             &mut writer,
-        )?;
-        processed += n as u64;
-        if processed >= next_report {
-            let seconds = started.elapsed().as_secs_f64().max(0.001);
-            eprintln!(
-                "event=barcode_progress reads={} elapsed_s={:.1} rate={:.0}/s",
-                processed,
-                seconds,
-                processed as f64 / seconds
-            );
-            next_report = (processed / 10_000_000 + 1) * 10_000_000;
-        }
-    }
-    writer.flush()?;
-    if chunk + 1 != index.chunks {
-        bail!(
-            "R2 boundary read IDs matched {}/{} chunks; FASTQ files may be out of sync",
-            chunk + 1,
-            index.chunks
-        )
+        )? as u64;
+        writer.flush()?;
     }
     let mut total = BarcodeStats::default();
     for s in &stats {
@@ -627,9 +625,11 @@ pub(crate) fn preprocess(
         slice_len: usize,
         max_mismatch: u8,
         matcher_version: u32,
+        input_signature: &'a str,
     }
+    let temp_stats = dir.join("stats.json.tmp");
     fs::write(
-        &stats_path,
+        &temp_stats,
         serde_json::to_vec_pretty(&Saved {
             orientation,
             stats: &stats,
@@ -637,8 +637,10 @@ pub(crate) fn preprocess(
             slice_len: c.barcode.slice_len,
             max_mismatch: c.barcode.max_mismatch,
             matcher_version: MATCHER_VERSION,
+            input_signature: &signature,
         })?,
     )?;
+    fs::rename(temp_stats, &stats_path)?;
     eprintln!(
         "event=barcode_done total={} exact_match={} match_within_threshold={} ambiguous={} unassigned={} elapsed_seconds={:.3}",
         total.total,

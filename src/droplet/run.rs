@@ -123,8 +123,10 @@ pub(crate) fn run(
             return Ok(());
         }
     } else if barcode_preprocessing_only {
-        let preprocessing = barcode::preprocess(&c, &manifest, &sidecar_dir)?;
-        write_barcode_qc(&preprocessing, &qc_dir)?;
+        if c.barcode_mode() != "none" {
+            let preprocessing = barcode::preprocess(&c, &manifest, &sidecar_dir)?;
+            write_barcode_qc(&preprocessing, &qc_dir)?;
+        }
         return Ok(());
     }
     let keep_bam = c.keep_bam || keep_bam_flag;
@@ -178,7 +180,7 @@ pub(crate) fn run(
             .spawn()
             .context("start barcode preprocessing child")?;
         let align_start = Instant::now();
-        let results = align_chunks(
+        let alignment = align_chunks(
             &c,
             &index_dir,
             &sidecar_dir,
@@ -187,14 +189,17 @@ pub(crate) fn run(
             keep_bam,
             &chunk_dir,
             &logs,
-        )?;
+        );
+        if alignment.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let results = alignment?;
         eprintln!(
             "event=align_done elapsed_seconds={:.3}",
             align_start.elapsed().as_secs_f64()
         );
-        let status = child
-            .wait()
-            .context("wait for barcode preprocessing child")?;
+        let status = status.context("wait for barcode preprocessing child")?;
         if !status.success() {
             bail!("barcode preprocessing child failed: {status}")
         }
@@ -443,7 +448,12 @@ fn load_barcodes(path: &Path) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
         let Some(tab) = line[..end].iter().position(|b| *b == b'\t') else {
             bail!("invalid barcode sidecar line in {}", path.display())
         };
-        map.insert(line[..tab].to_vec(), line[tab + 1..end].to_vec());
+        if map
+            .insert(line[..tab].to_vec(), line[tab + 1..end].to_vec())
+            .is_some()
+        {
+            bail!("duplicate read ID in barcode sidecar {}", path.display())
+        }
     }
     Ok(map)
 }
@@ -499,7 +509,16 @@ fn join_pairs_cb(pairs: &Path, sidecar: &Path) -> Result<()> {
         for slot in rest.iter_mut() {
             *slot = fields.next().unwrap_or(b"");
         }
-        let cb = map.get(read).map(|v| v.as_slice()).unwrap_or(b".");
+        let cb = map
+            .get(read)
+            .with_context(|| {
+                format!(
+                    "read ID {} missing from barcode sidecar {}",
+                    String::from_utf8_lossy(read),
+                    sidecar.display()
+                )
+            })?
+            .as_slice();
         writer.write_all(read)?;
         writer.write_all(b"\t")?;
         for f in rest {
@@ -741,6 +760,7 @@ pub(crate) fn align_chunk(
         pairs_writer,
         &cancel,
         two_read,
+        join_cb && !two_read,
     );
     if stamper_result.is_err() {
         cancel.store(true, Ordering::Release);
@@ -762,6 +782,12 @@ pub(crate) fn align_chunk(
         .unwrap_or_else(|_| Err(anyhow::anyhow!("pairs parser thread panicked")));
     let fastp_status = fastp.wait().context("wait for fastp")?;
     let bwa_status = bwa.wait().context("wait for bwa-mem3")?;
+    // Preserve input validation errors instead of hiding them behind a child
+    // process failing after the feeder closes its pipes early.
+    match &feeder_result {
+        Err(e) if stamper_result.is_ok() => bail!("stream R1/mate: {e:#}"),
+        _ => {}
+    }
     if !fastp_status.success() {
         bail!("fastp failed: {fastp_status}")
     }
@@ -810,6 +836,7 @@ fn stamp_sam(
     mut pairs: UnixStream,
     cancel: &AtomicBool,
     qname_cb: bool,
+    require_cb: bool,
 ) -> Result<()> {
     let mut reader = BufReader::with_capacity(1024 * 1024, input);
     let mut line = Vec::new();
@@ -857,6 +884,12 @@ fn stamp_sam(
             let cb = map.get(qname).map(Vec::as_slice);
             if cb.is_none() {
                 missing += 1;
+                if require_cb {
+                    bail!(
+                        "read ID {} missing from barcode sidecar",
+                        String::from_utf8_lossy(qname)
+                    );
+                }
             }
             (cb, qname)
         };
@@ -1149,6 +1182,8 @@ mod tests {
         .unwrap();
         let sidecar = dir.join("chunk-0000.tsv");
         std::fs::write(&sidecar, "r1\tAAAACCCCGGGGTTTT\n").unwrap();
+        assert!(join_pairs_cb(&pairs, &sidecar).is_err());
+        std::fs::write(&sidecar, "r1\tAAAACCCCGGGGTTTT\nr2\t.\n").unwrap();
         join_pairs_cb(&pairs, &sidecar).unwrap();
         let text = std::fs::read_to_string(&pairs).unwrap();
         let body: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();

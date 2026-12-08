@@ -55,13 +55,12 @@ class CoreTests(unittest.TestCase):
         """Chunk boundaries cover each original mate exactly once, with matching IDs."""
         manifest = json.loads((self.index / 'manifest.json').read_text())
         self.assertEqual(manifest['chunks'], 3)
-        self.assertTrue((self.index / 'r1.gzidx').is_file())
-        self.assertTrue((self.index / 'r2.gzidx').is_file())
+        self.assertTrue((self.index / 'input-001.gzidx').is_file())
+        self.assertTrue((self.index / 'input-002.gzidx').is_file())
         mates = [gzip.decompress((DATA / f'R{i}.fastq.gz').read_bytes()) for i in (1, 2)]
         chunks = [[], []]
         for mate in (0, 1):
-            key = f'r{mate + 1}_uncompressed_offset'
-            offsets = [boundary[key] for boundary in manifest['boundaries']]
+            offsets = [boundary['uncompressed_offsets'][mate] for boundary in manifest['boundaries']]
             self.assertEqual((offsets[0], offsets[-1]), (0, len(mates[mate])))
             for start, end in zip(offsets, offsets[1:]):
                 lines = mates[mate][start:end].splitlines()

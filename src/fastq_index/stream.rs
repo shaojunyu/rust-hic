@@ -18,15 +18,11 @@ fn open_paired_readers(
     threads: u32,
 ) -> Result<[io::Take<rapidgzip::RapidgzipReader>; 2]> {
     let m: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
-    if m.version != 1
-        || m.inputs.len() != 2
-        || m.boundaries.len() != m.chunks + 1
-        || chunk >= m.chunks
-    {
+    if !m.validate_shape() || chunk >= m.chunks {
         bail!("invalid FASTQ index or chunk number")
     }
     let mut readers = Vec::with_capacity(2);
-    for (mate, input) in m.inputs.iter().enumerate() {
+    for (mate, input) in m.inputs.iter().take(2).enumerate() {
         let fingerprint = fingerprint(
             Path::new(&input.path),
             input.index.clone(),
@@ -42,11 +38,8 @@ fn open_paired_readers(
         }
         let a = &m.boundaries[chunk];
         let b = &m.boundaries[chunk + 1];
-        let (start, end) = if mate == 0 {
-            (a.r1_uncompressed_offset, b.r1_uncompressed_offset)
-        } else {
-            (a.r2_uncompressed_offset, b.r2_uncompressed_offset)
-        };
+        let start = a.offset(mate).context("missing FASTQ start")?;
+        let end = b.offset(mate).context("missing FASTQ end")?;
         let length = end
             .checked_sub(start)
             .context("invalid FASTQ chunk boundaries")?;
@@ -58,9 +51,68 @@ fn open_paired_readers(
         .map_err(|_| anyhow::anyhow!("expected two FASTQ mates"))
 }
 
+fn open_extra_readers(
+    out: &Path,
+    chunk: usize,
+    threads: u32,
+) -> Result<Vec<io::Take<rapidgzip::RapidgzipReader>>> {
+    let m: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
+    if !m.validate_shape() || chunk >= m.chunks {
+        bail!("invalid FASTQ index or chunk number")
+    }
+    (2..m.inputs.len())
+        .map(|i| open_one(&m, out, chunk, i, threads))
+        .collect()
+}
+fn open_one(
+    m: &Manifest,
+    out: &Path,
+    chunk: usize,
+    i: usize,
+    threads: u32,
+) -> Result<io::Take<rapidgzip::RapidgzipReader>> {
+    let input = m.inputs.get(i).context("FASTQ input number out of range")?;
+    let fp = fingerprint(
+        Path::new(&input.path),
+        input.index.clone(),
+        input.uncompressed_size,
+    )?;
+    if (fp.size, fp.modified_ns, &fp.edge_sha256)
+        != (input.size, input.modified_ns, &input.edge_sha256)
+    {
+        bail!("input changed: {}", input.path)
+    }
+    let start = m.boundaries[chunk]
+        .offset(i)
+        .context("missing FASTQ start")?;
+    let end = m.boundaries[chunk + 1]
+        .offset(i)
+        .context("missing FASTQ end")?;
+    let length = end.checked_sub(start).context("invalid FASTQ boundaries")?;
+    Ok(open_indexed_reader(input, out, start, threads)?.take(length))
+}
+/// Open one indexed input for one chunk; input numbering is zero-based.
+pub(crate) fn open_chunk_input(
+    out: &Path,
+    chunk: usize,
+    input: usize,
+    threads: u32,
+) -> Result<BufReader<io::Take<rapidgzip::RapidgzipReader>>> {
+    let m: Manifest = serde_json::from_reader(File::open(out.join("manifest.json"))?)?;
+    if !m.validate_shape() || chunk >= m.chunks {
+        bail!("invalid FASTQ index or chunk number")
+    }
+    Ok(BufReader::with_capacity(
+        1024 * 1024,
+        open_one(&m, out, chunk, input, threads)?,
+    ))
+}
+
 struct PairedRecords<R: BufRead> {
     readers: [R; 2],
     records: [Vec<u8>; 2],
+    extras: Vec<R>,
+    extra_records: Vec<Vec<u8>>,
     pairs: u64,
 }
 
@@ -69,16 +121,57 @@ impl<R: BufRead> PairedRecords<R> {
         Self {
             readers,
             records: [Vec::new(), Vec::new()],
+            extras: Vec::new(),
+            extra_records: Vec::new(),
             pairs: 0,
         }
+    }
+
+    fn with_extras(mut self, extras: Vec<R>) -> Self {
+        self.extra_records = (0..extras.len()).map(|_| Vec::new()).collect();
+        self.extras = extras;
+        self
     }
 
     fn next(&mut self) -> Result<bool> {
         let first = read_fastq_for_interleaving(&mut self.readers[0], &mut self.records[0])?;
         let second = read_fastq_for_interleaving(&mut self.readers[1], &mut self.records[1])?;
         match (first, second) {
-            (false, false) => Ok(false),
+            (false, false) => {
+                for (i, (reader, record)) in self
+                    .extras
+                    .iter_mut()
+                    .zip(&mut self.extra_records)
+                    .enumerate()
+                {
+                    if read_fastq_for_interleaving(reader, record)? {
+                        bail!(
+                            "extra FASTQ {} has additional records at pair {}",
+                            i + 1,
+                            self.pairs + 1
+                        )
+                    }
+                }
+                Ok(false)
+            }
             (true, true) if fastq_id(&self.records[0]) == fastq_id(&self.records[1]) => {
+                for (i, (reader, record)) in self
+                    .extras
+                    .iter_mut()
+                    .zip(&mut self.extra_records)
+                    .enumerate()
+                {
+                    if !read_fastq_for_interleaving(reader, record)? {
+                        bail!("extra FASTQ {} ends before pair {}", i + 1, self.pairs + 1)
+                    }
+                    if fastq_id(record) != fastq_id(&self.records[0]) {
+                        bail!(
+                            "extra FASTQ {} ID differs at pair {}",
+                            i + 1,
+                            self.pairs + 1
+                        )
+                    }
+                }
                 self.pairs = self
                     .pairs
                     .checked_add(1)
@@ -172,7 +265,12 @@ pub(crate) fn stream_paired_with_threads<W: Write>(
             bail!("FASTQ stream cancelled")
         }
         if !paired.next().with_context(|| format!("chunk {chunk}"))? {
-            if paired.readers.iter().any(|r| r.get_ref().limit() != 0) {
+            if paired
+                .readers
+                .iter()
+                .chain(paired.extras.iter())
+                .any(|r| r.get_ref().limit() != 0)
+            {
                 bail!("truncated FASTQ chunk")
             }
             writer.flush()?;
@@ -281,10 +379,6 @@ pub(crate) fn stream_split(
             self.start == self.buffer.len() && self.spill.is_none()
         }
     }
-    let mut paired = PairedRecords::new(
-        open_paired_readers(out, chunk, threads)?
-            .map(|reader| BufReader::with_capacity(BUFFER_SIZE, reader)),
-    );
     let make = |path: &Path| Mate {
         path: path.to_owned(),
         writer: None,
@@ -298,6 +392,42 @@ pub(crate) fn stream_split(
     let scratch = paths[0]
         .parent()
         .context("FASTQ pipe has no parent directory")?;
+    // Connect both readers before validating records. Otherwise an error in
+    // the initial buffer can leave fastp blocked opening a FIFO forever.
+    for mate in &mut mates {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("FASTQ stream cancelled")
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&mate.path)
+            {
+                Ok(file) => {
+                    mate.writer = Some(file);
+                    break;
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("open {}", mate.path.display()))
+                }
+            }
+        }
+    }
+    // Opening the indexed inputs can fail too. Connect the pipes first so
+    // dropping their writers signals EOF to both consumers on any error.
+    let extras = open_extra_readers(out, chunk, threads)?
+        .into_iter()
+        .map(|reader| BufReader::with_capacity(BUFFER_SIZE, reader))
+        .collect();
+    let mut paired = PairedRecords::new(
+        open_paired_readers(out, chunk, threads)?
+            .map(|reader| BufReader::with_capacity(BUFFER_SIZE, reader)),
+    )
+    .with_extras(extras);
     let mut eof = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -316,7 +446,12 @@ pub(crate) fn stream_split(
                     bail!("FASTQ stream cancelled")
                 }
                 if !paired.next().with_context(|| format!("chunk {chunk}"))? {
-                    if paired.readers.iter().any(|r| r.get_ref().limit() != 0) {
+                    if paired
+                        .readers
+                        .iter()
+                        .chain(paired.extras.iter())
+                        .any(|r| r.get_ref().limit() != 0)
+                    {
                         bail!("truncated FASTQ chunk")
                     }
                     eof = true;
@@ -442,6 +577,7 @@ fn fastq_id(record: &[u8]) -> &[u8] {
         .unwrap_or_default();
     id.strip_suffix(b"/1")
         .or_else(|| id.strip_suffix(b"/2"))
+        .or_else(|| id.strip_suffix(b"/3"))
         .unwrap_or(id)
 }
 

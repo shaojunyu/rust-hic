@@ -44,9 +44,9 @@ class IndexBoundarySearch(unittest.TestCase):
                     manifest = json.loads((index / 'manifest.json').read_text())
                     boundary = manifest['boundaries'][1]
                     predicted = (manifest['inputs'][1]['uncompressed_size'] *
-                                 boundary['r1_uncompressed_offset'] //
+                                 boundary['uncompressed_offsets'][0] //
                                  manifest['inputs'][0]['uncompressed_size'])
-                    delta = boundary['r2_uncompressed_offset'] - predicted
+                    delta = boundary['uncompressed_offsets'][1] - predicted
                     self.assertGreater(sign * delta, 4 * 1024 * 1024)
                     for number, expected in [(1, first), (2, mate)]:
                         chunks = []

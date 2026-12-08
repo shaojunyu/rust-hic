@@ -267,8 +267,6 @@ pub(crate) fn submit(
             submitted.push(array_id.clone());
             jobs.alignment = Some(array_id.clone());
             write_json(&jobs_file, &jobs)?;
-            release_array(&array_id)?;
-
             let preprocessing_id = sbatch_named(
                 &args,
                 "rust-hic-droplet-preprocess",
@@ -302,6 +300,7 @@ pub(crate) fn submit(
             submitted.push(finish_id.clone());
             jobs.finish = Some(finish_id);
             write_json(&jobs_file, &jobs)?;
+            release_array(&array_id)?;
         } else {
             let prepare_id = sbatch_named(
                 &args,
@@ -336,8 +335,6 @@ pub(crate) fn submit(
             submitted.push(array_id.clone());
             jobs.alignment = Some(array_id.clone());
             write_json(&jobs_file, &jobs)?;
-            release_array(&array_id)?;
-
             let finish_id = sbatch_named(
                 &args,
                 "rust-hic-droplet-finish",
@@ -354,6 +351,7 @@ pub(crate) fn submit(
             submitted.push(finish_id.clone());
             jobs.finish = Some(finish_id);
             write_json(&jobs_file, &jobs)?;
+            release_array(&array_id)?;
         }
         Ok(())
     })();
@@ -417,7 +415,7 @@ fn prepare(plan: &SlurmPlan) -> Result<()> {
             "event=droplet_slurm_prepare chunks={} barcode_orientation={chosen}",
             plan.chunks
         );
-    } else {
+    } else if c.barcode_mode() != "none" {
         barcode_preprocessing_phase(plan)?;
     }
     Ok(())
@@ -486,7 +484,7 @@ fn chunk_task(plan: &SlurmPlan, chunk: usize) -> Result<()> {
         &index_dir,
         &sidecar_dir,
         chunk,
-        !c.is_two_read() && c.barcode_mode() != "post",
+        !c.is_two_read() && c.barcode_mode() == "fused",
         plan.keep_bam,
         &chunk_dir,
         &logs,
