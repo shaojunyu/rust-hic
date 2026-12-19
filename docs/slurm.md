@@ -16,6 +16,13 @@ path on each node. The shared scratch filesystem must allow execution of the
 copied rust-hic executable; node-local `/tmp` is not suitable for `scratch_dir`.
 Keep inputs and reference indexes unchanged until the workflow has finished.
 
+Bulk, single-cell and spatial runs build the raw FASTQ index first. When fastp
+is enabled, each alignment task runs it on its chunk. The fastp executable
+must be accessible from the alignment nodes. For bulk, the default map CPU
+request covers concurrent fastp and alignment workers. When fastp is enabled, the
+index job also runs fastp QC on a sample of the original reads. If adapter
+detection is enabled, it shares the detected sequences with all alignment tasks.
+
 ## Submit
 
 Start from the [minimal](example.minimal.config.yaml) or

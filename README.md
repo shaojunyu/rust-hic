@@ -27,6 +27,8 @@ FASTQ input requires a reference FASTA, chromosome sizes and an existing
 BWA-MEM2-compatible reference index. See [reference preparation](docs/usage.md#prepare-a-reference)
 for details. To generate an annotated configuration with all YAML settings, run
 `./rust-hic example-config > config.yaml`.
+You can also open the offline [configuration generator](docs/config-generator.html)
+in a browser to fill in paths and download the YAML.
 
 The `run` command defaults to local execution; `--mode slurm` submits the
 workflow to a Slurm cluster. Results are grouped under `matrix/`, `pairs/`,
@@ -43,6 +45,7 @@ default. See [restriction-fragment filtering](docs/usage.md#restriction-fragment
 before enabling it for your experiment.
 
 - [Usage, configuration and commands](docs/usage.md)
+- [Hi-C protocol references](docs/usage.md#protocol-references)
 - [Running across Slurm nodes](docs/slurm.md)
 - [Building from source and development](docs/building.md)
 

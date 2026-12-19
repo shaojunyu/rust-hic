@@ -76,9 +76,10 @@ fn job_cpus(c: &DropletConfig, args: &SlurmOptions) -> (usize, usize, usize) {
     // only needs one thread per mate (see the note in the README).
     // Local droplet chunks read R1 and R3 as paired FIFOs: two reader pools.
     let reader_threads = 2 * c.fastq_reader_threads as usize;
+    let fastp_threads = if c.fastp_enabled { c.fastp_threads } else { 0 };
     let chunk = args
         .map_cpus
-        .unwrap_or(c.threads_per_job + c.fastp_threads + reader_threads + 2)
+        .unwrap_or(c.threads_per_job + fastp_threads + reader_threads + 2)
         .max(1);
     let finish_base = c
         .sort_threads
@@ -434,6 +435,9 @@ fn index_phase(plan: &SlurmPlan) -> Result<()> {
             plan.chunks
         )
     }
+    if c.fastp_enabled {
+        run::raw_qc(c, &index_dir, &logs)?;
+    }
     eprintln!("event=droplet_slurm_index chunks={}", manifest.chunks);
     Ok(())
 }
@@ -465,8 +469,13 @@ fn barcode_preprocessing_phase(plan: &SlurmPlan) -> Result<()> {
 }
 
 fn chunk_task(plan: &SlurmPlan, chunk: usize) -> Result<()> {
-    let c = &plan.config;
+    let mut c = plan.config.clone();
     let logs = c.output_dir.join("logs");
+    if c.fastp_enabled {
+        let detected: crate::workflow::fastp::DetectedAdapters =
+            serde_json::from_reader(File::open(logs.join("fastp-adapters.json"))?)?;
+        c.detected_adapters = [detected.read1, detected.read2];
+    }
     let index_dir = c.index();
     let manifest = IndexManifest::load(&index_dir)?;
     if chunk >= manifest.chunks {
@@ -480,7 +489,7 @@ fn chunk_task(plan: &SlurmPlan, chunk: usize) -> Result<()> {
     let sidecar_dir = c.scratch().join("barcodes");
     let start_ms = now_ms()?;
     let result = run::align_chunk(
-        c,
+        &c,
         &index_dir,
         &sidecar_dir,
         chunk,

@@ -146,6 +146,7 @@ pub(crate) fn run(args: IndexArgs) -> Result<()> {
             &output.join("index.log"),
             true,
             false,
+            false,
         )?;
     } else {
         let chunk_spec = fastq

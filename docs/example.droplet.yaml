@@ -1,0 +1,11 @@
+read_pair: [R1.fastq.gz, R3.fastq.gz]
+barcode_read: R2.fastq.gz
+barcodes:
+  orientation: rc
+  regions:
+    - {bases: [9, 24], whitelist: cell-barcodes.txt}
+
+assembly: hg38
+reference: references/hg38.fa
+chromsizes: references/hg38.chrom.sizes
+output_dir: droplet-results

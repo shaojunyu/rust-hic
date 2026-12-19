@@ -48,8 +48,39 @@ fn terminate(p: &mut Child) {
     let _ = p.wait();
 }
 
+// Both external aligners read through named pipes. Chromap needs separate mates.
+fn feed_reads(
+    index: &Path,
+    chunk: usize,
+    first: &Path,
+    second: Option<&Path>,
+    cancel: &AtomicBool,
+    preprocessing: Option<(&fastp::Config, &Path, &str)>,
+) -> Result<Option<u64>> {
+    use crate::fastq_index::{forward_interleaved, split_interleaved, stream_paired, stream_split};
+    if let Some((fastp, logs, suffix)) = preprocessing {
+        let (_, pairs) = fastp.stream(index, chunk, logs, suffix, cancel, |input| {
+            let input = BufReader::with_capacity(128 * 1024, input);
+            let pairs = if let Some(second) = second {
+                split_interleaved(input, [first, second], cancel)?
+            } else {
+                forward_interleaved(input, open_writer(first, cancel)?, cancel)?
+            };
+            Ok(((), pairs))
+        })?;
+        Ok(Some(pairs))
+    } else if let Some(second) = second {
+        stream_split(index, chunk, [first, second], cancel, 1)?;
+        Ok(None)
+    } else {
+        let writer = open_writer(first, cancel)?;
+        Ok(Some(stream_paired(index, chunk, writer, cancel)?))
+    }
+}
+
 // Chromap emits either pairs or SAM, so retaining its alignments requires a
 // second pass. Keeping the first pass unchanged preserves its Hi-C semantics.
+#[allow(clippy::too_many_arguments)]
 fn chromap_bam(
     c: &FastqConfig,
     index: &Path,
@@ -57,6 +88,7 @@ fn chromap_bam(
     logs: &Path,
     i: usize,
     cancelled: &AtomicBool,
+    preprocessor: Option<&fastp::Config>,
 ) -> Result<()> {
     let f1 = dir.join("bam-read1.fifo");
     let f2 = dir.join("bam-read2.fifo");
@@ -95,8 +127,15 @@ fn chromap_bam(
         let first = &f1;
         let second = &f2;
         scope.spawn(move || {
-            let result = crate::fastq_index::stream_split(index, i, [first, second], cancel_ref, 1)
-                .map(|_| ());
+            let result = feed_reads(
+                index,
+                i,
+                first,
+                Some(second),
+                cancel_ref,
+                preprocessor.map(|fastp| (fastp, logs, ".bam")),
+            )
+            .map(|_| ());
             let _ = worker.send(result);
         });
         let bam_path = dir.join("alignments.bam");
@@ -156,19 +195,28 @@ pub(super) fn align_one(
     mem3: Option<(&Arc<bwa_mem3_rs::BwaIndex>, &Arc<bwa_mem3_rs::MemOpts>)>,
     cancelled: &AtomicBool,
     keep_bam: bool,
+    preprocessor: Option<&fastp::Config>,
 ) -> Result<(PathBuf, u64)> {
     if cancelled.load(Ordering::Acquire) {
         bail!("alignment cancelled")
     }
-    if let Some((reference, opts)) = mem3 {
-        let output = work.join(format!("align-{i:04}")).join("alignments.pairs");
-        return super::super::bwa_mem3::align_one(
-            c, index, work, logs, i, output, reference, opts, cancelled, keep_bam,
-        );
-    }
     let started = Instant::now();
     let dir = work.join(format!("align-{i:04}"));
     fs::create_dir(&dir)?;
+    if let Some((reference, opts)) = mem3 {
+        let align = |filtered| {
+            let output = dir.join("alignments.pairs");
+            let result = super::super::bwa_mem3::align_one(
+                c, index, &dir, logs, i, output, reference, opts, cancelled, keep_bam, filtered,
+            )?;
+            Ok(result)
+        };
+        return if let Some(fastp) = preprocessor {
+            fastp.stream(index, i, logs, "", cancelled, |input| align(Some(input)))
+        } else {
+            align(None)
+        };
+    }
     let f1 = dir.join("read1.fifo");
     let f2 = dir.join("read2.fifo");
     let is_chromap = c.aligner == "chromap";
@@ -211,13 +259,13 @@ pub(super) fn align_one(
         .spawn()
         .context("start aligner")?;
     enum Finished {
-        Stream(Result<()>),
+        Stream(Result<Option<u64>>),
         Parser(Result<super::super::sam::Counts>),
         Bam(Result<()>),
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
-    let count = thread::scope(|scope| -> Result<Option<super::super::sam::Counts>> {
+    let (count, fed) = thread::scope(|scope| -> Result<_> {
         let worker_cancel = Arc::clone(&cancel);
         let worker_tx = tx.clone();
         let first = f1.clone();
@@ -226,9 +274,9 @@ pub(super) fn align_one(
         let worker = thread::Builder::new()
             .name(format!("fq-{i:04}"))
             .spawn_scoped(scope, move || {
-                let result = (|| -> Result<()> {
+                let result = (|| -> Result<Option<u64>> {
                     let mut log = File::create(errpath)?;
-                    if is_chromap {
+                    if is_chromap && preprocessor.is_none() {
                         let bytes = crate::fastq_index::stream_split(
                             index,
                             i,
@@ -241,13 +289,20 @@ pub(super) fn align_one(
                             "paired_stream chunk={i} R1_bytes={} R2_bytes={}",
                             bytes[0], bytes[1]
                         )?;
-                    } else {
-                        let output = open_writer(&first, &worker_cancel)?;
-                        let pairs =
-                            crate::fastq_index::stream_paired(index, i, output, &worker_cancel)?;
+                        return Ok(None);
+                    }
+                    let pairs = feed_reads(
+                        index,
+                        i,
+                        &first,
+                        is_chromap.then_some(second.as_path()),
+                        &worker_cancel,
+                        preprocessor.map(|fastp| (fastp, logs, "")),
+                    )?;
+                    if let Some(pairs) = pairs {
                         writeln!(log, "paired_stream chunk={i} pairs={pairs}")?;
                     }
-                    Ok(())
+                    Ok(pairs)
                 })();
                 let _ = worker_tx.send(Finished::Stream(result));
             });
@@ -306,7 +361,7 @@ pub(super) fn align_one(
             }
         }
         drop(tx);
-        let (mut done, mut parsed, mut result) = (0, None, None);
+        let (mut done, mut parsed, mut result) = (None, None, None);
         let mut bam_done = !keep_bam || is_chromap;
         loop {
             if cancelled.load(Ordering::Acquire) {
@@ -315,13 +370,13 @@ pub(super) fn align_one(
             }
             while let Ok(r) = rx.try_recv() {
                 match r {
-                    Finished::Stream(r) => {
-                        done += 1;
-                        if let Err(e) = r {
+                    Finished::Stream(r) => match r {
+                        Ok(n) => done = Some(n),
+                        Err(e) => {
                             result = Some(e);
                             break;
                         }
-                    }
+                    },
                     Finished::Parser(r) => match r {
                         Ok(n) => parsed = Some(n),
                         Err(e) => {
@@ -354,7 +409,7 @@ pub(super) fn align_one(
                     result = Some(anyhow::anyhow!("{} chunk {i} failed: {s}", c.aligner));
                     break;
                 }
-                if done == 1 && (is_chromap || parsed.is_some()) && bam_done {
+                if done.is_some() && (is_chromap || parsed.is_some()) && bam_done {
                     break;
                 }
             }
@@ -365,9 +420,9 @@ pub(super) fn align_one(
             terminate(&mut aligner);
             return Err(e);
         };
-        Ok(parsed)
+        Ok((parsed, done.flatten()))
     })
-    .and_then(|parsed| -> Result<u64> {
+    .and_then(|(parsed, fed)| -> Result<(u64, Option<u64>)> {
         if let Some(n) = parsed {
             eprintln!(
                 "event=sam_parsed chunk={i} input_pairs={} selected_pairs={}",
@@ -377,7 +432,7 @@ pub(super) fn align_one(
                 File::create(logs.join(format!("align-{i:04}-sam-stats.json")))?,
                 &n,
             )?;
-            return Ok(n.input_pairs);
+            return Ok((n.input_pairs, fed));
         }
         let text = fs::read_to_string(&logpath)?;
         let count = text
@@ -388,14 +443,17 @@ pub(super) fn align_one(
         if count.len() != 1 || count[0] % 2 != 0 {
             bail!("chromap chunk {i} did not report a valid read count")
         };
-        Ok(count[0] / 2)
+        Ok((count[0] / 2, fed))
     })?;
+    if preprocessor.is_some() && fed != Some(count) {
+        bail!("aligner read {count} pairs but received {fed:?} from fastp");
+    }
     fs::remove_file(f1)?;
     if is_chromap {
         fs::remove_file(f2)?;
     }
     if keep_bam && is_chromap {
-        chromap_bam(c, index, &dir, logs, i, cancelled)?;
+        chromap_bam(c, index, &dir, logs, i, cancelled, preprocessor)?;
     }
     serde_json::to_writer_pretty(
         File::create(logs.join(format!("align-{i:04}-stats.json")))?,

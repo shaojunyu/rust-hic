@@ -30,9 +30,11 @@ fn main() {
     }
     let cli = cli::Cli::parse();
     let result = match cli.command {
-        Some(cli::Command::ExampleConfig { minimal }) => std::io::stdout()
+        Some(cli::Command::ExampleConfig { minimal, protocol }) => std::io::stdout()
             .lock()
-            .write_all(if minimal {
+            .write_all(if let Some(protocol) = protocol {
+                protocol.template()
+            } else if minimal {
                 include_bytes!("../docs/example.minimal.config.yaml")
             } else {
                 include_bytes!("../docs/example.config.yaml")

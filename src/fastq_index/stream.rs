@@ -184,8 +184,10 @@ impl<R: BufRead> PairedRecords<R> {
     }
 }
 
+type IndexedMate = BufReader<io::Take<rapidgzip::RapidgzipReader>>;
+
 pub(crate) struct PairedFastqReader {
-    paired: PairedRecords<BufReader<io::Take<rapidgzip::RapidgzipReader>>>,
+    paired: PairedRecords<IndexedMate>,
 }
 
 pub(crate) struct FastqPair {
@@ -207,32 +209,101 @@ impl PairedFastqReader {
     }
 
     pub fn next_pair(&mut self) -> Result<Option<FastqPair>> {
-        if !self.paired.next()? {
-            if self.paired.readers.iter().any(|r| r.get_ref().limit() != 0) {
-                bail!("truncated FASTQ chunk")
-            }
+        let pair = self.paired.read_pair()?;
+        if pair.is_none() {
+            self.paired.check_end()?;
+        }
+        Ok(pair)
+    }
+}
+
+impl<R: BufRead> PairedRecords<R> {
+    fn read_pair(&mut self) -> Result<Option<FastqPair>> {
+        if !self.next()? {
             return Ok(None);
         }
-        fn parts(record: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-            let mut lines = record.split(|&b| b == b'\n');
-            let _ = lines.next();
-            let seq = lines.next().context("missing FASTQ sequence")?;
-            let _ = lines.next();
-            let qual = lines.next().context("missing FASTQ quality")?;
-            Ok((
-                seq.strip_suffix(b"\r").unwrap_or(seq).to_vec(),
-                qual.strip_suffix(b"\r").unwrap_or(qual).to_vec(),
-            ))
+        Ok(Some(pair_from_records(&self.records)?))
+    }
+}
+
+fn pair_from_records(records: &[Vec<u8>; 2]) -> Result<FastqPair> {
+    fn parts(record: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+        let mut lines = record.split(|&b| b == b'\n');
+        let _ = lines.next();
+        let seq = lines.next().context("missing FASTQ sequence")?;
+        let _ = lines.next();
+        let qual = lines.next().context("missing FASTQ quality")?;
+        Ok((
+            seq.strip_suffix(b"\r").unwrap_or(seq).to_vec(),
+            qual.strip_suffix(b"\r").unwrap_or(qual).to_vec(),
+        ))
+    }
+    let (seq1, qual1) = parts(&records[0])?;
+    let (seq2, qual2) = parts(&records[1])?;
+    Ok(FastqPair {
+        name: fastq_id(&records[0])[1..].to_vec(),
+        seq1,
+        qual1,
+        seq2,
+        qual2,
+    })
+}
+
+pub(crate) struct InterleavedFastq<R> {
+    input: R,
+    records: [Vec<u8>; 2],
+}
+
+impl<R: BufRead> InterleavedFastq<R> {
+    pub(crate) fn new(input: R) -> Self {
+        Self {
+            input,
+            records: Default::default(),
         }
-        let (seq1, qual1) = parts(&self.paired.records[0])?;
-        let (seq2, qual2) = parts(&self.paired.records[1])?;
-        Ok(Some(FastqPair {
-            name: fastq_id(&self.paired.records[0])[1..].to_vec(),
-            seq1,
-            qual1,
-            seq2,
-            qual2,
-        }))
+    }
+
+    fn next_records(&mut self) -> Result<Option<&[Vec<u8>; 2]>> {
+        if !read_fastq_for_interleaving(&mut self.input, &mut self.records[0])? {
+            return Ok(None);
+        }
+        if !read_fastq_for_interleaving(&mut self.input, &mut self.records[1])? {
+            bail!("FASTQ stream ended before the second mate");
+        }
+        if fastq_id(&self.records[0]) != fastq_id(&self.records[1]) {
+            bail!("FASTQ mate IDs differ in interleaved stream");
+        }
+        Ok(Some(&self.records))
+    }
+
+    pub(crate) fn next_pair(&mut self) -> Result<Option<FastqPair>> {
+        self.next_records()?.map(pair_from_records).transpose()
+    }
+}
+
+impl PairedRecords<IndexedMate> {
+    fn open_split(index: &Path, chunk: usize, threads: u32) -> Result<Self> {
+        const BUFFER: usize = 128 * 1024;
+        let extras = open_extra_readers(index, chunk, threads)?
+            .into_iter()
+            .map(|r| BufReader::with_capacity(BUFFER, r))
+            .collect();
+        Ok(Self::new(
+            open_paired_readers(index, chunk, threads)?
+                .map(|r| BufReader::with_capacity(BUFFER, r)),
+        )
+        .with_extras(extras))
+    }
+
+    fn check_end(&self) -> Result<()> {
+        if self
+            .readers
+            .iter()
+            .chain(&self.extras)
+            .any(|r| r.get_ref().limit() != 0)
+        {
+            bail!("truncated FASTQ chunk");
+        }
+        Ok(())
     }
 }
 
@@ -302,6 +373,71 @@ pub(crate) fn stream_split(
     cancel: &AtomicBool,
     threads: u32,
 ) -> Result<[u64; 2]> {
+    stream_mates(paths, cancel, false, || {
+        let mut paired = PairedRecords::open_split(out, chunk, threads)?;
+        Ok(
+            move |consume: &mut dyn FnMut(&[Vec<u8>; 2]) -> Result<()>| {
+                if !paired.next().with_context(|| format!("chunk {chunk}"))? {
+                    paired.check_end()?;
+                    return Ok(false);
+                }
+                consume(&paired.records)?;
+                Ok(true)
+            },
+        )
+    })
+}
+
+pub(crate) fn forward_interleaved<R: BufRead, W: Write>(
+    input: R,
+    output: W,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut input = InterleavedFastq::new(input);
+    let mut output = BufWriter::with_capacity(128 * 1024, output);
+    let mut pairs = 0;
+    while let Some(records) = input.next_records()? {
+        if cancel.load(Ordering::Acquire) {
+            bail!("FASTQ stream cancelled");
+        }
+        for record in records {
+            output.write_all(record)?;
+        }
+        pairs += 1;
+    }
+    output.flush()?;
+    Ok(pairs)
+}
+
+pub(crate) fn split_interleaved<R: BufRead>(
+    input: R,
+    paths: [&Path; 2],
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut input = InterleavedFastq::new(input);
+    let mut pairs = 0;
+    stream_mates(paths, cancel, true, || {
+        Ok(|consume: &mut dyn FnMut(&[Vec<u8>; 2]) -> Result<()>| {
+            let Some(records) = input.next_records()? else {
+                return Ok(false);
+            };
+            consume(records)?;
+            pairs += 1;
+            Ok(true)
+        })
+    })?;
+    Ok(pairs)
+}
+
+fn stream_mates<F>(
+    paths: [&Path; 2],
+    cancel: &AtomicBool,
+    memory_only: bool,
+    source: impl FnOnce() -> Result<F>,
+) -> Result<[u64; 2]>
+where
+    F: FnMut(&mut dyn FnMut(&[Vec<u8>; 2]) -> Result<()>) -> Result<bool>,
+{
     const BUFFER_SIZE: usize = 128 * 1024;
     struct Spill {
         writer: BufWriter<File>,
@@ -318,7 +454,7 @@ pub(crate) fn stream_split(
         done: bool,
     }
     impl Mate {
-        fn append(&mut self, record: &[u8], scratch: &Path) -> Result<()> {
+        fn append(&mut self, record: &[u8], scratch: &Path, memory_only: bool) -> Result<()> {
             if self.start == self.buffer.len() && self.spill.is_none() {
                 self.buffer.clear();
                 self.start = 0;
@@ -327,7 +463,19 @@ pub(crate) fn stream_split(
                 self.buffer.extend_from_slice(record);
             } else {
                 if self.spill.is_none() {
-                    let file = tempfile::tempfile_in(scratch).context("create FASTQ spill file")?;
+                    let file = if memory_only {
+                        let fd = unsafe {
+                            libc::memfd_create(c"rust-hic-mate-buffer".as_ptr(), libc::MFD_CLOEXEC)
+                        };
+                        if fd < 0 {
+                            return Err(io::Error::last_os_error())
+                                .context("create anonymous mate buffer");
+                        }
+                        use std::os::fd::FromRawFd;
+                        unsafe { File::from_raw_fd(fd) }
+                    } else {
+                        tempfile::tempfile_in(scratch).context("create FASTQ spill file")?
+                    };
                     self.spill = Some(Spill {
                         writer: BufWriter::with_capacity(BUFFER_SIZE, file),
                         read: 0,
@@ -419,15 +567,7 @@ pub(crate) fn stream_split(
     }
     // Opening the indexed inputs can fail too. Connect the pipes first so
     // dropping their writers signals EOF to both consumers on any error.
-    let extras = open_extra_readers(out, chunk, threads)?
-        .into_iter()
-        .map(|reader| BufReader::with_capacity(BUFFER_SIZE, reader))
-        .collect();
-    let mut paired = PairedRecords::new(
-        open_paired_readers(out, chunk, threads)?
-            .map(|reader| BufReader::with_capacity(BUFFER_SIZE, reader)),
-    )
-    .with_extras(extras);
+    let mut next = source()?;
     let mut eof = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -445,20 +585,14 @@ pub(crate) fn stream_split(
                 if cancel.load(Ordering::Relaxed) {
                     bail!("FASTQ stream cancelled")
                 }
-                if !paired.next().with_context(|| format!("chunk {chunk}"))? {
-                    if paired
-                        .readers
-                        .iter()
-                        .chain(paired.extras.iter())
-                        .any(|r| r.get_ref().limit() != 0)
-                    {
-                        bail!("truncated FASTQ chunk")
+                if !next(&mut |records| {
+                    for (mate, record) in mates.iter_mut().zip(records) {
+                        mate.append(record, scratch, memory_only)?;
                     }
+                    Ok(())
+                })? {
                     eof = true;
                     break;
-                }
-                for (mate, record) in mates.iter_mut().zip(&paired.records) {
-                    mate.append(record, scratch)?;
                 }
             }
             progressed = true;
@@ -541,6 +675,62 @@ pub(crate) fn stream_split(
             }
         }
     }
+}
+
+/// Randomly sample complete tuples from the beginning of each indexed chunk.
+pub(crate) fn sample_pairs(index: &Path, outputs: &[&Path]) -> Result<usize> {
+    const MAX_SAMPLE: usize = 131_072;
+    let manifest: Manifest = serde_json::from_reader(File::open(index.join("manifest.json"))?)?;
+    if !manifest.validate_shape()
+        || manifest.inputs.len() != outputs.len()
+        || !(2..=3).contains(&outputs.len())
+    {
+        bail!("invalid FASTQ index for raw QC sampling");
+    }
+    let mut writers = outputs
+        .iter()
+        .map(|p| File::create(p).map(BufWriter::new))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut sampled = 0;
+    let mut seed = 0x6a09_e667_f3bc_c909u64;
+    for chunk in 0..manifest.chunks {
+        let quota =
+            MAX_SAMPLE / manifest.chunks + usize::from(chunk < MAX_SAMPLE % manifest.chunks);
+        let mut paired = PairedRecords::open_split(index, chunk, 1)?;
+        // Select without replacement from the first 2 * quota records. Record
+        // positions are shared by all mates, and no reads are buffered for sampling.
+        let mut slots = 2 * quota;
+        let mut remaining = quota;
+        while remaining > 0
+            && paired
+                .next()
+                .with_context(|| format!("sample chunk {chunk}"))?
+        {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if seed % slots as u64 >= remaining as u64 {
+                slots -= 1;
+                continue;
+            }
+            for (writer, record) in writers
+                .iter_mut()
+                .zip(paired.records.iter().chain(&paired.extra_records))
+            {
+                writer.write_all(record)?;
+            }
+            sampled += 1;
+            remaining -= 1;
+            slots -= 1;
+        }
+        if remaining > 0 {
+            paired.check_end()?;
+        }
+    }
+    for writer in &mut writers {
+        writer.flush()?;
+    }
+    Ok(sampled)
 }
 
 fn read_fastq_for_interleaving<R: BufRead>(reader: &mut R, record: &mut Vec<u8>) -> Result<bool> {

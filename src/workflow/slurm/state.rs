@@ -48,6 +48,8 @@ pub(crate) struct IndexDone {
     pub(super) start_ms: u64,
     pub(super) end_ms: u64,
     pub(super) manifest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) adapters: Option<crate::workflow::fastp::DetectedAdapters>,
 }
 
 #[derive(Serialize, Deserialize)]

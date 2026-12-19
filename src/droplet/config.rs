@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -47,9 +47,17 @@ pub(crate) struct DropletConfig {
     /// fastp executable.
     #[serde(default = "default_fastp")]
     pub fastp_executable: PathBuf,
-    /// Adapter sequence for both gDNA reads (Nextera mosaic end).
-    #[serde(default = "default_adapter")]
-    pub adapter: String,
+    /// Enable fastp adapter trimming and quality filtering.
+    #[serde(default = "fastp_enabled")]
+    pub fastp_enabled: bool,
+    /// Infer adapters once from the raw paired-end QC sample.
+    #[serde(default)]
+    pub detect_adapter_for_pe: bool,
+    /// Explicit adapter sequence for both mates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(skip)]
+    pub detected_adapters: [Option<String>; 2],
     /// Scratch directory; defaults to <output_dir>/scratch.
     #[serde(default)]
     pub scratch_dir: Option<PathBuf>,
@@ -348,11 +356,12 @@ fn default_bwa_mem3() -> PathBuf {
 fn default_aligner() -> String {
     "bwa-mem3".into()
 }
+fn fastp_enabled() -> bool {
+    true
+}
+
 fn default_fastp() -> PathBuf {
     "/projects/b1042/YueLab/JW/rusthic-droplet/build/bin/fastp".into()
-}
-fn default_adapter() -> String {
-    "CTGTCTCTTATACACATCT".into()
 }
 fn default_chunk_size() -> String {
     "2GiB".into()
@@ -412,6 +421,159 @@ fn resolve(base: &Path, p: PathBuf) -> PathBuf {
     }
 }
 
+#[derive(Deserialize)]
+struct ReadPairProbe {
+    read_pair: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BarcodePositions {
+    regions: Vec<BarcodePosition>,
+    orientation: Option<String>,
+    separator: Option<String>,
+    #[serde(default)]
+    linkers: Vec<LinkerRegion>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BarcodePosition {
+    bases: [usize; 2],
+    whitelist: PathBuf,
+    sequence_column: Option<usize>,
+    name_column: Option<usize>,
+    #[serde(default = "default_round_mismatch")]
+    max_mismatches: u8,
+}
+
+fn expand_read_pair(text: &str) -> Result<DropletConfig> {
+    use serde_json::{json, Value};
+
+    let mut config: Value = serde_saphyr::from_str(text)?;
+    let fields = config
+        .as_object_mut()
+        .context("configuration must be a mapping")?;
+    let pair = fields
+        .remove("read_pair")
+        .context("read_pair is required")?;
+    let [first, second]: [PathBuf; 2] = serde_json::from_value(pair)
+        .context("read_pair must contain two FASTQ paths in mapping order")?;
+    for key in [
+        "read1",
+        "read2",
+        "read3",
+        "sequencing_layout",
+        "barcode",
+        "whitelist",
+        "cell_barcode",
+    ] {
+        if fields.contains_key(key) {
+            bail!("read_pair cannot be combined with {key}");
+        }
+    }
+    let extra = fields
+        .get("barcode_read")
+        .is_some_and(|value| !value.is_null());
+    let barcodes: BarcodePositions = serde_json::from_value(
+        fields
+            .remove("barcodes")
+            .context("read_pair requires barcodes")?,
+    )
+    .context("parse barcodes")?;
+    if barcodes.regions.is_empty() {
+        bail!("barcodes.regions must contain at least one barcode");
+    }
+    for region in &barcodes.regions {
+        if region.bases[0] == 0 || region.bases[0] > region.bases[1] {
+            bail!("barcode bases must be an ascending 1-based inclusive range");
+        }
+    }
+    fields.insert("read1".into(), json!(first));
+    if extra {
+        if barcodes.regions.len() != 1 {
+            bail!("a separate barcode_read requires one barcode region");
+        }
+        let region = &barcodes.regions[0];
+        if region.sequence_column.is_some()
+            || region.name_column.is_some()
+            || barcodes.separator.is_some()
+            || !barcodes.linkers.is_empty()
+        {
+            bail!("a separate barcode_read requires a one-column sequence whitelist");
+        }
+        fields.insert("sequencing_layout".into(), json!("droplet_three_read"));
+        fields.insert("read3".into(), json!(second));
+        fields.insert("whitelist".into(), json!(region.whitelist));
+        fields.insert(
+            "barcode".into(),
+            json!({
+                "slice_start": region.bases[0] - 1,
+                "slice_len": region.bases[1] - region.bases[0] + 1,
+                "orientation": barcodes.orientation.as_deref().unwrap_or("rc"),
+                "max_mismatch": region.max_mismatches,
+            }),
+        );
+    } else {
+        let rounds: Vec<_> = barcodes.regions.iter().enumerate().map(|(i, region)| json!({
+            "round_name": format!("round{}", i + 1),
+            "first_base": region.bases[0],
+            "last_base": region.bases[1],
+            "whitelist_file": region.whitelist,
+            "whitelist_sequence_column": region.sequence_column,
+            "whitelist_identifier_column": region.name_column,
+            "barcode_identifier": if region.name_column.is_some() { "well_name" } else { "sequence" },
+            "maximum_mismatches": region.max_mismatches,
+        })).collect();
+        fields.insert("sequencing_layout".into(), json!("two_read"));
+        fields.insert("read2".into(), json!(second));
+        fields.insert(
+            "cell_barcode".into(),
+            json!({
+                "barcode_orientation": barcodes.orientation.as_deref().unwrap_or("forward"),
+                "barcode_rounds": rounds,
+                "linker_regions": barcodes.linkers,
+                "barcode_structure": {"separator": barcodes.separator.unwrap_or_default()},
+            }),
+        );
+    }
+    if !fields.contains_key("aligner_index") {
+        let reference = fields
+            .get("reference")
+            .context("reference is required")?
+            .clone();
+        fields.insert("aligner_index".into(), reference);
+    }
+    if !fields.contains_key("prefix") {
+        let out: PathBuf = serde_json::from_value(
+            fields
+                .get("output_dir")
+                .context("output_dir is required")?
+                .clone(),
+        )?;
+        let prefix = out
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("output_dir needs a directory name")?;
+        fields.insert("prefix".into(), json!(prefix));
+    }
+    let aligner = if fields.get("aligner").and_then(Value::as_str) == Some("bwa") {
+        "bwa"
+    } else {
+        "bwa-mem3"
+    };
+    fields
+        .entry("aligner_executable")
+        .or_insert_with(|| json!(aligner));
+    fields
+        .entry("fastp_executable")
+        .or_insert_with(|| json!("fastp"));
+    fields
+        .entry("matrix")
+        .or_insert_with(|| json!({"enabled": true, "scool": true}));
+    serde_json::from_value(config).context("invalid read_pair configuration")
+}
+
 impl DropletConfig {
     pub(crate) fn load(path: &Path) -> Result<(Self, PathBuf)> {
         let path = fs::canonicalize(path)
@@ -420,17 +582,30 @@ impl DropletConfig {
             .parent()
             .context("configuration has no parent directory")?
             .to_path_buf();
-        let mut c: Self = serde_saphyr::from_reader(
-            File::open(&path).with_context(|| format!("open {}", path.display()))?,
-        )
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let compact = serde_saphyr::from_str::<ReadPairProbe>(&text)?
+            .read_pair
+            .is_some();
+        let mut c = if compact {
+            expand_read_pair(&text)
+        } else {
+            serde_saphyr::from_str(&text).map_err(Into::into)
+        }
         .with_context(|| format!("parse {}", path.display()))?;
         c.read1 = resolve(&base, std::mem::take(&mut c.read1));
         c.reference = resolve(&base, std::mem::take(&mut c.reference));
         c.aligner_index = resolve(&base, std::mem::take(&mut c.aligner_index));
-        c.aligner_executable = resolve(&base, std::mem::take(&mut c.aligner_executable));
+        c.aligner_executable = if compact {
+            crate::workflow::fastp::resolve_executable(&base, &c.aligner_executable, "aligner")?
+        } else {
+            resolve(&base, std::mem::take(&mut c.aligner_executable))
+        };
         c.chromsizes = resolve(&base, std::mem::take(&mut c.chromsizes));
         c.output_dir = resolve(&base, std::mem::take(&mut c.output_dir));
-        c.fastp_executable = resolve(&base, std::mem::take(&mut c.fastp_executable));
+        if c.fastp_enabled {
+            c.fastp_executable =
+                crate::workflow::fastp::resolve_executable(&base, &c.fastp_executable, "fastp")?;
+        }
         for p in [
             &mut c.read2,
             &mut c.barcode_read,
@@ -473,7 +648,7 @@ impl DropletConfig {
         if self.threads_per_job == 0 || self.threads_per_job > 128 {
             bail!("threads_per_job must be 1..=128")
         }
-        if self.fastp_threads == 0 || self.fastp_threads > 16 {
+        if self.fastp_enabled && !(1..=16).contains(&self.fastp_threads) {
             bail!("fastp_threads must be 1..=16")
         }
         if !(1..=256).contains(&self.sort_threads) {
@@ -611,12 +786,6 @@ impl DropletConfig {
             bail!(
                 "aligner executable is not a file: {}",
                 self.aligner_executable.display()
-            )
-        }
-        if !self.fastp_executable.is_file() {
-            bail!(
-                "fastp executable is not a file: {}",
-                self.fastp_executable.display()
             )
         }
         Ok(())
@@ -766,6 +935,18 @@ impl DropletConfig {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn adapters(&self) -> [Option<&str>; 2] {
+        if let Some(adapter) = self.adapter.as_deref() {
+            [Some(adapter); 2]
+        } else if self.detect_adapter_for_pe {
+            self.detected_adapters
+                .each_ref()
+                .map(|adapter| adapter.as_deref())
+        } else {
+            [Some("CTGTCTCTTATACACATCT"); 2]
+        }
     }
 
     pub(crate) fn scratch(&self) -> PathBuf {

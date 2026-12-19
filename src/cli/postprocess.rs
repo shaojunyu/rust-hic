@@ -112,6 +112,7 @@ fn run(
             digest: None,
             input_pairs: inputs,
             fastq: None,
+            fastp: None,
             input_sorted: false,
             output_dir: workspace.path().join("result"),
             output: Default::default(),

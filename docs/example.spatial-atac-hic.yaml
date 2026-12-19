@@ -1,0 +1,14 @@
+read_pair: [R1.fastq.gz, R2.fastq.gz]
+barcodes:
+  regions:
+    - {bases: [23, 30], whitelist: barcode_B_50.txt}
+    - {bases: [61, 68], whitelist: barcode_A_50.txt}
+  linkers:
+    - {region_name: linker2, first_base: 31, last_base: 60, expected_sequence: ATCCACGTGCTTGAGAGGCCAGAGCATTCG, maximum_mismatches: 3}
+    - {region_name: linker1, first_base: 69, last_base: 98, expected_sequence: GTGGCCGATGTTTCGCATCGGCGTACGACT, maximum_mismatches: 3}
+additional_trimming: {read2_five_prime_bases: 117}
+
+assembly: mm10
+reference: references/mm10.fa
+chromsizes: references/mm10.chrom.sizes
+output_dir: spatial-results

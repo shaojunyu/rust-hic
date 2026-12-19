@@ -92,6 +92,7 @@ fn run_index(plan: &Plan, layout: &Layout, c: &mut Config) -> Result<()> {
     }
     let start_ms = now_ms()?;
     let fastq = c.fastq.as_mut().context("missing FASTQ configuration")?;
+    let filtered = c.fastp.as_ref().is_some_and(|f| f.enabled);
     let index = if fastq.index_dir.is_some() {
         align::index(
             fastq,
@@ -100,12 +101,13 @@ fn run_index(plan: &Plan, layout: &Layout, c: &mut Config) -> Result<()> {
             &layout.log("fastq-index"),
             false,
             true,
+            filtered,
         )?
     } else {
         let final_index = plan.work.join("fastq-index");
         if final_index.exists() {
             // A completed rename may have survived a preemption before its marker.
-            align::validate_reusable_index(fastq, &final_index)?;
+            align::validate_reusable_index(fastq, &final_index, filtered)?;
             crate::fastq_index::verify(&final_index, 1)?;
             final_index
         } else {
@@ -120,6 +122,7 @@ fn run_index(plan: &Plan, layout: &Layout, c: &mut Config) -> Result<()> {
                 &layout.log("fastq-index"),
                 false,
                 false,
+                filtered,
             );
             if let Err(e) = result {
                 let retained = attempt.keep();
@@ -133,6 +136,12 @@ fn run_index(plan: &Plan, layout: &Layout, c: &mut Config) -> Result<()> {
     if fastq.chunks != Some(plan.chunks) {
         bail!("index chunk count differs from submitted array")
     }
+    let adapters = c
+        .fastp
+        .as_ref()
+        .map(|f| f.raw_qc(&index, &plan.work, &layout.logs()))
+        .transpose()?
+        .flatten();
     let state = IndexDone {
         schema: SCHEMA,
         run_id: plan.run_id.clone(),
@@ -140,6 +149,7 @@ fn run_index(plan: &Plan, layout: &Layout, c: &mut Config) -> Result<()> {
         start_ms,
         end_ms: now_ms()?,
         manifest_sha256: hash_file(&index.join("manifest.json"))?,
+        adapters,
     };
     write_json(&plan.work.join("index-complete.json"), &state)?;
     eprintln!(
@@ -191,7 +201,7 @@ fn run_chunk(plan: &Plan, c: &Config, chunk: usize) -> Result<()> {
     if chunk >= plan.chunks {
         bail!("chunk {chunk} is out of range 0..{}", plan.chunks)
     }
-    let index = index_done(plan, c)?;
+    let mut index = index_done(plan, c)?;
     let final_dir = chunk_dir(plan, chunk);
     if final_dir.exists() {
         validate_chunk(plan, c, chunk, &index)?;
@@ -204,6 +214,11 @@ fn run_chunk(plan: &Plan, c: &Config, chunk: usize) -> Result<()> {
         .tempdir_in(plan.work.join("attempts"))?;
     let fastq = c.fastq.as_ref().context("missing FASTQ configuration")?;
     let cancelled = AtomicBool::new(false);
+    let fastp = c
+        .fastp
+        .as_ref()
+        .filter(|f| f.enabled)
+        .map(|f| f.with_detected(index.adapters.take()));
     let result = align::map_with_completed(
         fastq,
         &index_path(plan, c)?,
@@ -212,6 +227,7 @@ fn run_chunk(plan: &Plan, c: &Config, chunk: usize) -> Result<()> {
         Some(chunk),
         &cancelled,
         c.keep_bam,
+        fastp.as_ref(),
         |_, _| Ok(()),
     );
     if let Err(e) = result {
@@ -329,8 +345,9 @@ fn copy_chunk_logs(plan: &Plan, layout: &Layout, chunk: usize) -> Result<()> {
         let Some(name_text) = name.to_str() else {
             continue;
         };
-        if name_text.starts_with(&prefix)
-            && (name_text.ends_with(".log") || name_text.ends_with(".json"))
+        if (name_text.starts_with(&prefix)
+            && (name_text.ends_with(".log") || name_text.ends_with(".json")))
+            || name_text.starts_with(&format!("fastp-{chunk:04}."))
         {
             fs::copy(entry.path(), layout.logs().join(name))?;
         }
@@ -355,7 +372,10 @@ fn run_finish(plan: &Plan, layout: &Layout, c: &mut Config) -> Result<()> {
     let manifest: serde_json::Value = read_json(&index_path(plan, c)?.join("manifest.json"))?;
     for expected in [
         fastq.expected_pairs,
-        manifest.get("pairs").and_then(|x| x.as_u64()),
+        manifest
+            .get("pairs")
+            .and_then(|x| x.as_u64())
+            .filter(|_| !c.fastp.as_ref().is_some_and(|f| f.enabled)),
     ]
     .into_iter()
     .flatten()

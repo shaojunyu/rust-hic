@@ -1,0 +1,14 @@
+read_pair: [R1.fastq.gz, R2.fastq.gz]
+barcodes:
+  separator: ","
+  regions:
+    - {bases: [1, 8], whitelist: adaptor_Hi-C_bc2, sequence_column: 3, name_column: 1}
+    - {bases: [24, 31], whitelist: adaptor_Hi-C_bc1, sequence_column: 3, name_column: 1}
+  linkers:
+    - {region_name: linker2, first_base: 9, last_base: 23, expected_sequence: TGACTTGTAGTGCAG, maximum_mismatches: 5}
+additional_trimming: {read1_five_prime_bases: 12, read2_five_prime_bases: 35}
+
+assembly: hg38
+reference: references/hg38.fa
+chromsizes: references/hg38.chrom.sizes
+output_dir: gage-results

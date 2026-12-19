@@ -266,6 +266,7 @@ pub(super) fn map_and_prepare(
             None,
             &failed,
             c.keep_bam,
+            c.fastp.as_ref().filter(|f| f.enabled),
             |i, path| {
                 chunk_event(
                     &layout.logs(),

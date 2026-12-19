@@ -39,6 +39,31 @@ class ExampleConfigTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_compact_protocol_templates_pass_preflight(self):
+        for filename in ('R1.fastq.gz', 'R2.fastq.gz', 'R3.fastq.gz'):
+            shutil.copy(DATA / 'R1.fastq.gz', self.work / filename)
+        (self.work / 'references').mkdir()
+        for assembly in ('hg38', 'mm10'):
+            for suffix in ('.fa', '.chrom.sizes'):
+                shutil.copy(self.work / f'hg38{suffix}',
+                            self.work / f'references/{assembly}{suffix}')
+            for suffix in ('.amb', '.ann', '.bwt.2bit.64', '.pac'):
+                (self.work / f'references/{assembly}.fa{suffix}').touch()
+        for name in ('cell-barcodes.txt', 'adaptor_Hi-C_bc1', 'adaptor_Hi-C_bc2',
+                     'barcode_A_50.txt', 'barcode_B_50.txt'):
+            (self.work / name).write_text('AAAAAAAAAAAAAAAA\n')
+
+        for protocol in ('droplet', 'gage-seq', 'spatial-atac-hic'):
+            with self.subTest(protocol=protocol):
+                example = command(BIN, 'example-config', '--protocol', protocol)
+                self.assertEqual(example.returncode, 0, example.stderr)
+                self.assertEqual(example.stdout, (ROOT / f'docs/example.{protocol}.yaml').read_text())
+                config = self.work / f'{protocol}.yaml'
+                config.write_text(example.stdout + '\naligner_executable: /bin/true\nfastp_enabled: false\n')
+                check = command(BIN, 'run', config, '--check')
+                self.assertEqual(check.returncode, 0, check.stderr)
+                self.assertIn('Droplet configuration valid', check.stdout)
+
     def test_minimal_example_is_embedded(self):
         result = command(BIN, 'example-config', '--minimal')
         self.assertEqual(result.returncode, 0, result.stderr)

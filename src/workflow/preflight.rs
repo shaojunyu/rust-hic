@@ -328,6 +328,10 @@ fn prepare_with(
     if formats.len() > 1 {
         bail!("pairs inputs use incompatible column layouts");
     }
+    if let Some(preprocessor) = c.fastp.as_mut().filter(|f| f.enabled) {
+        c.fastq.as_ref().context("fastp requires FASTQ input")?;
+        preprocessor.resolve(base)?;
+    }
     if let Some(fastq) = &mut c.fastq {
         align::resolve(fastq, base)?;
         if fastq.aligner != "chromap" {
@@ -345,7 +349,11 @@ fn prepare_with(
             )
         })?;
         if let Some(index) = &fastq.index_dir {
-            align::validate_reusable_index(fastq, index)?;
+            align::validate_reusable_index(
+                fastq,
+                index,
+                c.fastp.as_ref().is_some_and(|f| f.enabled),
+            )?;
             if verify_index {
                 crate::fastq_index::verify(index, 1)
                     .with_context(|| format!("verify reusable FASTQ index {}", index.display()))?;

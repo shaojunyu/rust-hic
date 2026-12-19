@@ -127,6 +127,7 @@ pub fn run(args: MapArgs) -> Result<()> {
             &work.path().join("index.log"),
             false,
             true,
+            false,
         )?;
         if let Some(i) = chunk {
             eprintln!("Mapping chunk {i} (chunk numbers start at 0)");

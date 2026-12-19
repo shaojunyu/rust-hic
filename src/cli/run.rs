@@ -136,6 +136,7 @@ pub(crate) struct SlurmOptions {
 struct LayoutProbe {
     #[serde(default)]
     sequencing_layout: Option<String>,
+    read_pair: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,7 +151,14 @@ fn probe_layout(path: &Path) -> Result<Layout> {
         .with_context(|| format!("read configuration {}", path.display()))?;
     let probe: LayoutProbe = serde_saphyr::from_str(&text)
         .with_context(|| format!("parse configuration {}", path.display()))?;
-    match probe.sequencing_layout.as_deref().unwrap_or("bulk") {
+    match probe
+        .sequencing_layout
+        .as_deref()
+        .unwrap_or(if probe.read_pair.is_some() {
+            "two_read"
+        } else {
+            "bulk"
+        }) {
         "bulk" => Ok(Layout::Bulk),
         "droplet_three_read" | "droplet" | "three_read" | "two_read" => Ok(Layout::Droplet),
         other => {

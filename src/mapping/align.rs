@@ -1,5 +1,6 @@
 mod config;
 mod external;
+use crate::workflow::fastp;
 use anyhow::{bail, Context, Result};
 pub(crate) use config::DEFAULT_INDEX_THREADS_PER_MATE;
 pub use config::{resolve, resolve_index, FastqConfig};
@@ -60,7 +61,11 @@ pub(crate) fn run_index_command(
     child.wait().context("wait for FASTQ index process")
 }
 /// Check reusable-index metadata before creating output or starting alignment.
-pub(crate) fn validate_reusable_index(c: &FastqConfig, path: &Path) -> Result<usize> {
+pub(crate) fn validate_reusable_index(
+    c: &FastqConfig,
+    path: &Path,
+    filtered: bool,
+) -> Result<usize> {
     #[derive(Deserialize)]
     struct IndexInput {
         path: PathBuf,
@@ -102,7 +107,8 @@ pub(crate) fn validate_reusable_index(c: &FastqConfig, path: &Path) -> Result<us
             );
         }
     }
-    if let (Some(actual), Some(expected)) = (manifest.pairs, c.expected_pairs) {
+    if let (Some(actual), Some(expected)) = (manifest.pairs.filter(|_| !filtered), c.expected_pairs)
+    {
         if actual != expected {
             bail!("FASTQ index pair count {actual} does not match expected {expected}")
         }
@@ -117,10 +123,11 @@ pub fn index(
     log: &Path,
     show: bool,
     verify_reused: bool,
+    filtered: bool,
 ) -> Result<PathBuf> {
     let reused = c.index_dir.is_some();
     let path = if let Some(path) = &c.index_dir {
-        validate_reusable_index(c, path)?;
+        validate_reusable_index(c, path, filtered)?;
         fs::write(log, format!("event=index_reuse path={}\n", path.display()))?;
         path.clone()
     } else {
@@ -169,7 +176,7 @@ pub fn index(
         bail!("index chunk count must be between 1 and 256")
     }
     c.chunks = Some(chunks);
-    if let Some(expected) = c.expected_pairs {
+    if let Some(expected) = c.expected_pairs.filter(|_| !filtered) {
         let manifest: serde_json::Value =
             serde_json::from_reader(File::open(path.join("manifest.json"))?)?;
         if let Some(actual) = manifest.get("pairs").and_then(|v| v.as_u64()) {
@@ -196,6 +203,7 @@ pub fn map(
         chunk,
         &cancelled,
         false,
+        None,
         |_, _| Ok(()),
     )
 }
@@ -210,6 +218,7 @@ pub(crate) fn map_with_completed<F>(
     chunk: Option<usize>,
     cancelled: &AtomicBool,
     keep_bam: bool,
+    preprocessor: Option<&fastp::Config>,
     completed: F,
 ) -> Result<Vec<PathBuf>>
 where
@@ -267,6 +276,7 @@ where
                     mem3.as_ref().map(|(index, opts)| (index, opts)),
                     cancelled,
                     keep_bam,
+                    preprocessor,
                 ) {
                     Ok((p, n)) => match completed(i, &p) {
                         Ok(()) => output.lock().unwrap().push((i, p, n)),
@@ -311,7 +321,10 @@ where
         })?
     };
     for expected in [
-        manifest.get("pairs").and_then(|x| x.as_u64()),
+        manifest
+            .get("pairs")
+            .and_then(|x| x.as_u64())
+            .filter(|_| preprocessor.is_none()),
         c.expected_pairs,
     ]
     .into_iter()

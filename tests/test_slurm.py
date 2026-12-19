@@ -196,6 +196,73 @@ class SlurmWorkflow(unittest.TestCase):
                     np.testing.assert_array_equal(a[f'resolutions/{resolution}/pixels/{col}'][:],
                                                   b[f'resolutions/{resolution}/pixels/{col}'][:])
 
+    def test_bulk_fastp_runs_after_raw_index_in_local_and_slurm_runs(self):
+        executable = self.root / 'fastp'
+        executable.write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+if '--detect_adapter_for_pe' in sys.argv:
+    out = Path(sys.argv[sys.argv.index('--json') + 1])
+    a = Path(sys.argv[sys.argv.index('--in1') + 1]).read_bytes().splitlines()[::4]
+    b = Path(sys.argv[sys.argv.index('--in2') + 1]).read_bytes().splitlines()[::4]
+    assert 0 < len(a) == len(b) < 1024
+    assert any(int(r[5:-2]) < 512 for r in a)
+    assert any(int(r[5:-2]) >= 512 for r in a)
+    assert [r.removesuffix(b'/1') for r in a] == [r.removesuffix(b'/2') for r in b]
+    out.write_text(json.dumps({'adapter_cutting': {
+        'read1_adapter_sequence': 'AGATCGGAAGAGCAC',
+        'read2_adapter_sequence': 'unspecified',
+    }}))
+    raise SystemExit(0)
+assert sys.argv[1:4] == ['--stdin', '--interleaved_in', '--stdout']
+args = dict(zip(sys.argv[4::2], sys.argv[5::2]))
+assert args['--adapter_sequence'] == 'AGATCGGAAGAGCAC'
+assert args['--adapter_sequence_r2'] == ''
+lines = sys.stdin.buffer.read().splitlines(keepends=True)
+records = [lines[i:i + 8] for i in range(0, len(lines), 8)
+           if int(lines[i].split(b'/')[0].removeprefix(b'@read')) % 2 == 0]
+sys.stdout.buffer.write(b''.join(line for record in records for line in record))
+Path(args['--json']).write_text(json.dumps({'summary': {
+    'before_filtering': {'total_reads': len(lines) // 4},
+    'after_filtering': {'total_reads': len(records) * 2},
+}}))
+Path(args['--html']).write_text('<html>fastp report</html>')
+""")
+        executable.chmod(0o755)
+        self.base['fastp'] = {'executable': str(executable), 'detect_adapter_for_pe': True}
+        self.base['fastq'].update(chunks=2, expected_pairs=512)
+        index = self.root / 'raw-index'
+        result = call(BIN, 'index', self.base['fastq']['read1'], self.base['fastq']['read2'],
+                      '--chunks', '2', '-o', index)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.base['fastq']['index_dir'] = str(index)
+
+        local = self.root / 'local-fastp'
+        config = self.root / 'local-fastp.json'
+        config.write_text(json.dumps({**self.base, 'output_dir': str(local)}))
+        result = call(BIN, 'run', config, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        slurm = self.root / 'slurm-fastp'
+        result = self.submit(slurm)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        work = Path((slurm / 'work-dir.txt').read_text().strip())
+        for _ in range(2):
+            result = self.stage(work, 'index')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(list((slurm / 'logs').glob('fastp-0*')))
+        self.assertTrue((slurm / 'logs/fastp-adapters.json').is_file())
+        for chunk in range(self.base['fastq']['chunks']):
+            result = self.stage(work, 'map', chunk)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.stage(work, 'finish')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for output in (local, slurm):
+            self.assertEqual(len(list((output / 'logs').glob('fastp-0*.html'))), 2)
+            report = json.loads(layout.qc(output, 'report.json').read_text())
+            self.assertEqual(report['counts']['input_read_pairs'], 512)
+        self.assertEqual(layout.pairs(local).read_bytes(), layout.pairs(slurm).read_bytes())
+
     def test_end_to_end_matches_local_and_retries_are_safe(self):
         out = self.root / "distributed result's %J"
         submitted = self.submit(out, extra=('--keep-bam', '--sbatch-arg=--qos=normal'))

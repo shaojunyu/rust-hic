@@ -1,6 +1,6 @@
 //! In-process bwa-mem3 alignment and direct structured-field to pairs conversion.
 use super::{align::FastqConfig, sam};
-use crate::fastq_index::{FastqPair, PairedFastqReader};
+use crate::fastq_index::{FastqPair, InterleavedFastq, PairedFastqReader};
 use anyhow::{bail, Context, Result};
 use bwa_mem3_rs::{
     AlignScratch, AlignedFields, AlignedFieldsSink, BwaIndex, IdBases, Mate, MemOpts, MemPeStat,
@@ -8,8 +8,8 @@ use bwa_mem3_rs::{
 };
 use crossbeam_channel::{bounded, SendTimeoutError};
 use std::{
-    fs::{self, File},
-    io::{BufWriter, Write},
+    fs::File,
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -277,7 +277,7 @@ fn align_batch(
 pub fn align_one(
     c: &FastqConfig,
     index_dir: &Path,
-    work: &Path,
+    dir: &Path,
     logs: &Path,
     i: usize,
     output: PathBuf,
@@ -285,10 +285,9 @@ pub fn align_one(
     opts: &Arc<MemOpts>,
     cancelled: &AtomicBool,
     keep_bam: bool,
+    filtered: Option<std::process::ChildStdout>,
 ) -> Result<(PathBuf, u64)> {
     let started = Instant::now();
-    let dir = work.join(format!("align-{i:04}"));
-    fs::create_dir(&dir)?;
     let mut bam_writer = if keep_bam {
         Some(super::bam::create_index_writer(
             &dir.join("alignments.bam"),
@@ -310,7 +309,15 @@ pub fn align_one(
         let decoder = thread::Builder::new()
             .name(format!("fq-{i:04}"))
             .spawn_scoped(scope, move || -> Result<u64> {
-                let mut reader = PairedFastqReader::open(index_dir, i)?;
+                let mut next_pair: Box<dyn FnMut() -> Result<Option<FastqPair>>> =
+                    if let Some(filtered) = filtered {
+                        let mut reader =
+                            InterleavedFastq::new(BufReader::with_capacity(128 * 1024, filtered));
+                        Box::new(move || reader.next_pair())
+                    } else {
+                        let mut reader = PairedFastqReader::open(index_dir, i)?;
+                        Box::new(move || reader.next_pair())
+                    };
                 let mut first = 0u64;
                 loop {
                     if decoder_cancel.load(Ordering::Relaxed) || cancelled.load(Ordering::Acquire) {
@@ -318,7 +325,7 @@ pub fn align_one(
                     }
                     let mut pairs = Vec::with_capacity(BATCH_PAIRS);
                     while pairs.len() < BATCH_PAIRS {
-                        match reader.next_pair()? {
+                        match next_pair()? {
                             Some(p) => pairs.push(p),
                             None => break,
                         }

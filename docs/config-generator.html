@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rust-hic configuration generator</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f4f6f2;
+    --card: #fff;
+    --ink: #182922;
+    --muted: #4c6157;
+    --line: #d5dfd8;
+    --green: #235e49;
+    --tint: #e8f1eb;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font: 16px/1.5 system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--page);
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0; }
+  main { width: min(1240px, 100% - 48px); margin: 38px auto 56px; }
+  header { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 27px; }
+  h1 { margin: 3px 0 0; font-size: clamp(25px, 4.5vw, 37px); line-height: 1.18; letter-spacing: -.045em; }
+  h2 { margin: 0 0 14px; font-size: 1rem; letter-spacing: -.012em; }
+  p { margin: 0; }
+  a { color: var(--green); text-underline-offset: 3px; }
+  .project { font: 700 .83rem var(--mono); color: var(--green); }
+  .workspace { display: grid; grid-template-columns: minmax(0, 1.06fr) minmax(0, .94fr); gap: 24px; align-items: start; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 3px 8px #153b2210; }
+  form { padding: 23px; }
+  form section, details { padding-top: 19px; margin-top: 19px; border-top: 1px solid var(--line); }
+  label { display: block; min-width: 0; font-size: .82rem; font-weight: 650; }
+  input, select, textarea, button { font: inherit; }
+  input:not([type=checkbox]), select { width: 100%; min-height: 39px; margin-top: 5px; padding: 7px 10px; border: 1px solid #b9c9bf; border-radius: 7px; background: #fbfcfa; color: var(--ink); font: .82rem var(--mono); }
+  input[aria-invalid=true] { border-color: #a1312a; }
+  :focus-visible { outline: 2px solid #2e8162; outline-offset: 2px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .barcode-row { display: grid; grid-template-columns: 73px 73px minmax(0, 1fr); gap: 8px; padding: 0; border: 0; margin: 0 0 12px; min-width: 0; }
+  legend { padding: 0; margin-bottom: 4px; font-size: .81rem; font-weight: 700; }
+  .hint { color: var(--muted); font-size: .8rem; margin: -7px 0 13px; }
+  .citation { color: var(--muted); font-size: .81rem; margin-top: 10px; }
+  .citation a { display: block; width: fit-content; }
+  summary { cursor: pointer; font-weight: 650; font-size: .91rem; }
+  details .grid { margin-top: 12px; }
+  .check { display: flex; align-items: center; gap: 7px; margin-top: 13px; font-size: .86rem; }
+  input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--green); }
+  .preview { position: sticky; top: 20px; min-width: 0; padding: 16px; }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 11px; }
+  .toolbar h2 { margin: 0; font: 650 .85rem var(--mono); }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  button { border: 1px solid #c2d3c7; border-radius: 7px; font-size: .81rem; font-weight: 650; padding: 6px 10px; cursor: pointer; color: var(--ink); background: var(--tint); }
+  button:hover:not(:disabled) { background: #d8e9dd; }
+  .primary { color: #fff; background: var(--green); border-color: var(--green); }
+  .primary:hover:not(:disabled) { background: #194d3a; }
+  button:disabled { opacity: .55; cursor: default; }
+  textarea { display: block; width: 100%; min-height: 365px; resize: vertical; padding: 16px; border: 0; border-radius: 8px; background: #192c25; color: #e2f2e8; font: .8rem/1.75 var(--mono); tab-size: 2; }
+  .preview-footer { margin-top: 12px; color: var(--muted); font-size: .8rem; }
+  code { font-family: var(--mono); overflow-wrap: anywhere; }
+  #status { min-height: 1.4em; color: var(--green); margin-top: 6px; }
+  #status.error { color: #922c25; }
+  [hidden] { display: none !important; }
+  @media (max-width: 830px) { .workspace { grid-template-columns: 1fr; } .preview { position: static; } }
+  @media (max-width: 480px) {
+    main { width: calc(100% - 24px); margin-top: 22px; }
+    header { align-items: start; flex-direction: column; gap: 8px; margin-bottom: 16px; }
+    form { padding: 15px; }
+    .grid { grid-template-columns: 1fr; }
+    .barcode-row { grid-template-columns: 57px 57px minmax(0, 1fr); }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><p class="project">rust-hic</p><h1>Configuration generator</h1></div>
+    <a href="usage.md">Configuration guide</a>
+  </header>
+
+  <div class="workspace">
+    <form class="card" id="config">
+      <label for="protocol">Library protocol</label>
+      <select id="protocol" aria-describedby="protocol-citation">
+        <option value="droplet">Droplet Hi-C</option>
+        <option value="gage">GAGE-seq</option>
+        <option value="spatial">Spatial-ATAC-Hi-C</option>
+        <option value="bulk">Bulk Hi-C</option>
+      </select>
+      <p class="citation" id="protocol-citation">
+        <a id="paper-title" target="_blank" rel="noopener noreferrer"></a>
+        <span id="paper-details"></span>
+      </p>
+
+      <section aria-labelledby="inputs-title">
+        <h2 id="inputs-title">FASTQ inputs</h2>
+        <div class="grid">
+          <label>First genomic FASTQ<input name="first" required spellcheck="false"></label>
+          <label>Second genomic FASTQ<input name="second" required spellcheck="false"></label>
+          <label id="barcode-file">Barcode FASTQ<input name="barcodeRead" spellcheck="false"></label>
+        </div>
+      </section>
+
+      <section id="barcode-section" aria-labelledby="barcode-title">
+        <h2 id="barcode-title">Barcode positions</h2>
+        <p class="hint" id="barcode-hint"></p>
+        <div id="regions"></div>
+        <label>Barcode orientation
+          <select name="orientation">
+            <option value="forward">Forward</option>
+            <option value="rc">Reverse complement</option>
+            <option value="auto">Auto</option>
+          </select>
+        </label>
+      </section>
+
+      <section aria-labelledby="reference-title">
+        <h2 id="reference-title">Reference and output</h2>
+        <div class="grid">
+          <label>Assembly<input name="assembly" required spellcheck="false"></label>
+          <label>Chromosome sizes<input name="chromsizes" required spellcheck="false"></label>
+          <label>Reference FASTA<input name="reference" required spellcheck="false"></label>
+          <label>Output directory<input name="output" required spellcheck="false"></label>
+        </div>
+      </section>
+
+      <details>
+        <summary>Run options</summary>
+        <div class="grid">
+          <label>Index prefix<input name="index" spellcheck="false" placeholder="Defaults to reference FASTA"></label>
+          <label id="aligner-file">Aligner executable<input name="aligner" spellcheck="false" placeholder="bwa-mem3 on PATH"></label>
+          <label id="trim-first">First mate 5′ trim (bp)<input name="trimFirst" type="number" min="0" step="1"></label>
+          <label id="trim-second">Second mate 5′ trim (bp)<input name="trimSecond" type="number" min="0" step="1"></label>
+        </div>
+        <label class="check"><input name="fastp" type="checkbox">Enable fastp QC</label>
+        <label class="check" id="adapter-option"><input name="detect" type="checkbox">Detect adapters from sampled reads</label>
+      </details>
+    </form>
+
+    <section class="card preview" aria-labelledby="preview-title">
+      <div class="toolbar">
+        <h2 id="preview-title">config.yaml</h2>
+        <div class="actions">
+          <button id="copy" type="button">Copy YAML</button>
+          <button class="primary" id="download" type="button">Download YAML</button>
+        </div>
+      </div>
+      <textarea id="yaml" aria-labelledby="preview-title" spellcheck="false" wrap="off" readonly></textarea>
+      <div class="preview-footer">
+        <p>Relative paths are resolved from the saved YAML file.</p>
+        <p><code>rust-hic run config.yaml --check</code></p>
+        <p id="status" role="status"></p>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+'use strict';
+
+const presets = {
+  droplet: {
+    paper: {
+      title: 'Droplet Hi-C enables scalable, single-cell profiling of chromatin architecture in heterogeneous tissues',
+      details: 'Chang et al. · Nature Biotechnology (2025)',
+      doi: '10.1038/s41587-024-02447-1'
+    },
+    second: 'R3.fastq.gz', barcodeRead: 'R2.fastq.gz', assembly: 'hg38',
+    output: 'droplet-results', orientation: 'rc',
+    regions: [{bases: [9, 24], whitelist: 'cell-barcodes.txt'}]
+  },
+  gage: {
+    paper: {
+      title: 'GAGE-seq concurrently profiles multiscale 3D genome organization and gene expression in single cells',
+      details: 'Zhou et al. · Nature Genetics (2024)',
+      doi: '10.1038/s41588-024-01745-3'
+    },
+    assembly: 'hg38', output: 'gage-results', separator: ',', trim: [12, 35],
+    regions: [
+      {bases: [1, 8], whitelist: 'adaptor_Hi-C_bc2', sequence_column: 3, name_column: 1},
+      {bases: [24, 31], whitelist: 'adaptor_Hi-C_bc1', sequence_column: 3, name_column: 1}
+    ],
+    linkers: [
+      {region_name: 'linker2', first_base: 9, last_base: 23, expected_sequence: 'TGACTTGTAGTGCAG', maximum_mismatches: 5}
+    ]
+  },
+  spatial: {
+    paper: {
+      title: 'Spatial chromatin architecture and accessibility co-profiling of mammalian tissues',
+      details: 'Wang et al. · Nature Methods (2026)',
+      doi: '10.1038/s41592-026-03217-4'
+    },
+    assembly: 'mm10', output: 'spatial-results', trim: [0, 117],
+    regions: [
+      {bases: [23, 30], whitelist: 'barcode_B_50.txt'},
+      {bases: [61, 68], whitelist: 'barcode_A_50.txt'}
+    ],
+    linkers: [
+      {region_name: 'linker2', first_base: 31, last_base: 60, expected_sequence: 'ATCCACGTGCTTGAGAGGCCAGAGCATTCG', maximum_mismatches: 3},
+      {region_name: 'linker1', first_base: 69, last_base: 98, expected_sequence: 'GTGGCCGATGTTTCGCATCGGCGTACGACT', maximum_mismatches: 3}
+    ]
+  },
+  bulk: {
+    paper: {
+      title: 'A 3D map of the human genome at kilobase resolution reveals principles of chromatin looping',
+      details: 'Rao et al. · Cell (2014) · In situ Hi-C reference',
+      doi: '10.1016/j.cell.2014.11.021'
+    },
+    assembly: 'hg38', output: 'bulk-results'
+  }
+};
+
+const form = document.getElementById('config');
+const protocol = document.getElementById('protocol');
+const controls = form.elements;
+const regions = document.getElementById('regions');
+const yaml = document.getElementById('yaml');
+const status = document.getElementById('status');
+const copy = document.getElementById('copy');
+const download = document.getElementById('download');
+const quote = JSON.stringify;
+
+function flowMap(record) {
+  return '{' + Object.entries(record).map(([key, val]) => key + ': ' + quote(val)).join(', ') + '}';
+}
+
+function showStatus(message, error = false) {
+  status.textContent = message;
+  status.classList.toggle('error', error);
+}
+
+function createRegion(region, index) {
+  const row = document.createElement('fieldset');
+  row.className = 'barcode-row';
+  const legend = document.createElement('legend');
+  legend.textContent = 'Region ' + (index + 1);
+  row.append(legend);
+  for (const [name, title, value] of [
+    ['start', 'Start', region.bases[0]],
+    ['end', 'End', region.bases[1]],
+    ['whitelist', 'Whitelist path', region.whitelist]
+  ]) {
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    label.textContent = title;
+    input.name = name + index;
+    input.required = true;
+    input.spellcheck = false;
+    if (name !== 'whitelist') {
+      input.type = 'number';
+      input.min = '1';
+      input.step = '1';
+    }
+    input.value = value;
+    label.append(input);
+    row.append(label);
+  }
+  return row;
+}
+
+function applyPreset() {
+  const preset = presets[protocol.value];
+  const bulk = protocol.value === 'bulk';
+  const paperTitle = document.getElementById('paper-title');
+  paperTitle.textContent = preset.paper.title;
+  paperTitle.href = 'https://doi.org/' + preset.paper.doi;
+  document.getElementById('paper-details').textContent = preset.paper.details;
+  controls.first.value = 'R1.fastq.gz';
+  controls.second.value = preset.second ?? 'R2.fastq.gz';
+  controls.barcodeRead.value = preset.barcodeRead ?? '';
+  controls.barcodeRead.required = Boolean(preset.barcodeRead);
+  controls.assembly.value = preset.assembly;
+  controls.reference.value = 'references/' + preset.assembly + '.fa';
+  controls.chromsizes.value = 'references/' + preset.assembly + '.chrom.sizes';
+  controls.output.value = preset.output;
+  controls.orientation.value = preset.orientation ?? 'forward';
+  controls.index.value = '';
+  controls.aligner.value = '';
+  controls.fastp.checked = !bulk;
+  controls.detect.checked = false;
+  controls.trimFirst.value = preset.trim?.[0] ?? '';
+  controls.trimSecond.value = preset.trim?.[1] ?? '';
+  document.getElementById('barcode-file').hidden = !preset.barcodeRead;
+  document.getElementById('barcode-section').hidden = bulk;
+  document.getElementById('aligner-file').hidden = bulk;
+  document.getElementById('trim-first').hidden = !preset.trim;
+  document.getElementById('trim-second').hidden = !preset.trim;
+  document.getElementById('barcode-hint').textContent =
+    (preset.barcodeRead ? 'Positions on the barcode FASTQ.' : 'Positions on the second genomic FASTQ.') +
+    ' Number bases from 1 and include both ends.';
+  regions.replaceChildren(...(preset.regions ?? []).map(createRegion));
+  update();
+}
+
+function update() {
+  const preset = presets[protocol.value];
+  const bulk = protocol.value === 'bulk';
+  const value = name => controls[name].value.trim();
+  const text = name => quote(value(name));
+  const first = value('first');
+  const second = value('second');
+  const errors = [];
+  const required = ['first', 'second', 'assembly', 'reference', 'chromsizes', 'output'];
+  if (preset.barcodeRead) required.push('barcodeRead');
+  for (const name of required) controls[name].removeAttribute('aria-invalid');
+  if (required.some(name => !value(name))) {
+    errors.push('Fill in the FASTQ, reference and output fields.');
+    for (const name of required) {
+      if (!value(name)) controls[name].setAttribute('aria-invalid', 'true');
+    }
+  }
+  if (first && (first === second || (preset.barcodeRead && [first, second].includes(value('barcodeRead'))))) {
+    errors.push('Each FASTQ path must be different.');
+  }
+
+  controls.detect.disabled = !controls.fastp.checked;
+  document.getElementById('adapter-option').hidden = !controls.fastp.checked;
+  const lines = ['assembly: ' + text('assembly'), 'chromsizes: ' + text('chromsizes')];
+  if (bulk) {
+    lines.push('', 'fastq:', '  read1: ' + text('first'), '  read2: ' + text('second'),
+      '  reference: ' + text('reference'), '  aligner_index: ' + quote(value('index') || value('reference')));
+    if (controls.fastp.checked) {
+      lines.push('', 'fastp:', '  enabled: true');
+      if (controls.detect.checked) lines.push('  detect_adapter_for_pe: true');
+    }
+    lines.push('', 'output_dir: ' + text('output'), 'scratch_dir: "."');
+  } else {
+    lines.push('reference: ' + text('reference'), 'output_dir: ' + text('output'),
+      '', 'read_pair: ' + quote([first, second]));
+    if (preset.barcodeRead) lines.push('barcode_read: ' + text('barcodeRead'));
+    lines.push('barcodes:');
+    if (preset.barcodeRead || value('orientation') !== 'forward') lines.push('  orientation: ' + value('orientation'));
+    if (preset.separator) lines.push('  separator: ' + quote(preset.separator));
+    lines.push('  regions:');
+    for (const [index, region] of preset.regions.entries()) {
+      const start = controls['start' + index];
+      const end = controls['end' + index];
+      const whitelist = controls['whitelist' + index];
+      const validRange = [start, end].every(input => Number.isSafeInteger(input.valueAsNumber) && input.valueAsNumber >= 1) &&
+        start.valueAsNumber <= end.valueAsNumber;
+      for (const input of [start, end, whitelist]) input.removeAttribute('aria-invalid');
+      if (!validRange) {
+        errors.push('Region ' + (index + 1) + ' needs an ascending range of positive integers.');
+        start.setAttribute('aria-invalid', 'true');
+        end.setAttribute('aria-invalid', 'true');
+      }
+      if (!whitelist.value.trim()) {
+        errors.push('Enter a whitelist path for region ' + (index + 1) + '.');
+        whitelist.setAttribute('aria-invalid', 'true');
+      }
+      lines.push('    - ' + flowMap({...region, bases: [start.valueAsNumber, end.valueAsNumber], whitelist: whitelist.value.trim()}));
+    }
+    if (preset.linkers) {
+      lines.push('  linkers:', ...preset.linkers.map(linker => '    - ' + flowMap(linker)));
+    }
+    if (preset.trim) {
+      const trimming = {};
+      for (const [name, key] of [['trimFirst', 'read1_five_prime_bases'], ['trimSecond', 'read2_five_prime_bases']]) {
+        const input = controls[name];
+        const count = input.value === '' ? 0 : input.valueAsNumber;
+        input.removeAttribute('aria-invalid');
+        if (!Number.isSafeInteger(count) || count < 0) {
+          input.setAttribute('aria-invalid', 'true');
+          errors.push('Enter nonnegative whole numbers for 5′ trim.');
+        } else if (count > 0) {
+          trimming[key] = count;
+        }
+      }
+      if (Object.keys(trimming).length) lines.push('additional_trimming: ' + flowMap(trimming));
+    }
+    if (value('index')) lines.push('aligner_index: ' + text('index'));
+    if (value('aligner')) lines.push('aligner_executable: ' + text('aligner'));
+    if (!controls.fastp.checked) lines.push('fastp_enabled: false');
+    if (controls.fastp.checked && controls.detect.checked) lines.push('detect_adapter_for_pe: true');
+  }
+
+  yaml.value = lines.join('\n') + '\n';
+  copy.disabled = download.disabled = errors.length > 0;
+  showStatus(errors[0] ?? '', errors.length > 0);
+}
+
+form.addEventListener('submit', event => event.preventDefault());
+form.addEventListener('input', event => { if (event.target !== protocol) update(); });
+protocol.addEventListener('change', applyPreset);
+copy.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(yaml.value);
+    showStatus('YAML copied.');
+  } catch {
+    yaml.focus();
+    yaml.select();
+    const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘C' : 'Ctrl+C';
+    showStatus(document.execCommand('copy') ? 'YAML copied.' : 'YAML selected. Press ' + shortcut + ' to copy.');
+  }
+});
+download.addEventListener('click', () => {
+  const url = URL.createObjectURL(new Blob([yaml.value], {type: 'application/yaml'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'config.yaml';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+applyPreset();
+</script>
+</body>
+</html>

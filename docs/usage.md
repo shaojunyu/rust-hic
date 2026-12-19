@@ -105,6 +105,87 @@ that too for any aligner. Different chromosome subsets are allowed, but at
 least one name must match. These checks do not compare the FASTA sequence with
 the aligner index; the reference and its indexes must be kept consistent.
 
+### Single-cell and spatial configuration
+
+Open [the offline configuration generator](config-generator.html) in a
+browser to select a protocol, fill in the FASTQ and reference paths, and
+download the YAML. It also supports bulk FASTQ input.
+
+Generate a template for the layout used by your library.
+
+```sh
+rust-hic example-config --protocol droplet > droplet.yaml
+rust-hic example-config --protocol gage-seq > gage.yaml
+rust-hic example-config --protocol spatial-atac-hic > spatial.yaml
+```
+
+`read_pair` lists the two genomic FASTQ mates in mapping order. When a
+separate `barcode_read` is present, barcode coordinates refer to that read.
+Otherwise they refer to the second file in `read_pair`. Each region lists a
+1-based inclusive `bases` range and its whitelist. A separate barcode read
+uses one region. Multiple regions on the second mate are combined in the
+order given. Use `barcodes.linkers` and `additional_trimming` when the
+protocol needs to check a linker or remove bases before mapping. The templates
+show the positions of the tested layouts. Adjust these positions and
+whitelists for your library.
+
+Set the reference FASTA, chromosome sizes, assembly and output directory.
+The aligner index prefix defaults to the reference path. The compact format
+looks for `bwa-mem3` and `fastp` on `PATH` and enables `.mcool` and
+`.scool` output by default. Run `rust-hic run spatial.yaml --check` to check
+paths and configuration before running with `rust-hic run spatial.yaml`.
+
+### Protocol references
+
+- **Droplet Hi-C.** Chang et al., *Nature Biotechnology* 43, 1694–1707 (2025). [Droplet Hi-C enables scalable, single-cell profiling of chromatin architecture in heterogeneous tissues](https://doi.org/10.1038/s41587-024-02447-1)
+- **GAGE-seq.** Zhou et al., *Nature Genetics* 56, 1701–1711 (2024). [GAGE-seq concurrently profiles multiscale 3D genome organization and gene expression in single cells](https://doi.org/10.1038/s41588-024-01745-3)
+- **Spatial-ATAC-Hi-C.** Wang et al., *Nature Methods* 23, 2015–2028 (2026). [Spatial chromatin architecture and accessibility co-profiling of mammalian tissues](https://doi.org/10.1038/s41592-026-03217-4)
+- **Bulk Hi-C (in situ Hi-C reference).** Rao et al., *Cell* 159, 1665–1680 (2014). [A 3D map of the human genome at kilobase resolution reveals principles of chromatin looping](https://doi.org/10.1016/j.cell.2014.11.021)
+
+### Optional fastp preprocessing
+
+For bulk FASTQ input, add a top-level block to the run configuration:
+
+```yaml
+fastp:
+  enabled: true
+  threads: 4
+  length_required: 30
+  detect_adapter_for_pe: true
+```
+
+Bulk skips fastp when the block is omitted or `enabled: false`. When enabled,
+rust-hic indexes the raw paired gzip FASTQs, then streams each chunk through
+fastp and into the aligner. Intermediate FASTQ records travel through pipes.
+Each chunk writes `logs/fastp-NNNN.json`, `logs/fastp-NNNN.html` and
+`logs/fastp-NNNN.log`. Set `fastp.executable` to a path or use `fastp` on
+`PATH`. An index can be reused for the same raw FASTQs. When set,
+`fastq.expected_pairs` checks the total retained read pairs across chunks.
+When fastp is enabled, rust-hic runs a raw QC pass after indexing and before
+alignment. It distributes a budget of up to 131,072 read pairs across the
+existing index chunks and takes a reproducible random sample from each chunk
+prefix. Short chunks can yield fewer reads than their share of the budget.
+Only the sample FASTQs are written temporarily. The sample report is in
+`logs/fastp-raw.json` and `logs/fastp-raw.html`.
+
+Set `fastp.detect_adapter_for_pe: true` to infer adapters from the bulk sample.
+In the `droplet_three_read` and `two_read` layouts, set the top-level
+`detect_adapter_for_pe: true`. All alignment chunks use the same accepted
+sequences. An undetected mate still uses overlap-based trimming. Explicit bulk
+`fastp.adapter_sequence` and `fastp.adapter_sequence_r2` values or a single-cell
+`adapter` setting take precedence. The sample size and detected sequences are
+written to `logs/fastp-adapters.json`. Detection defaults to off.
+
+Single-cell raw QC runs before barcode extraction and protocol trimming.
+For three-read data, fastp evaluates the genomic pair (R1/R3) together and the
+separate barcode read (R2) as single-end QC in `logs/fastp-raw-barcode.json`
+and `logs/fastp-raw-barcode.html`. The barcode read is sampled for the report
+with adapter trimming disabled. Both single-cell layouts enable fastp by
+default. Set `fastp_enabled: false` to skip sample QC and fastp filtering.
+Barcode extraction still runs, and `two_read` still applies
+`additional_trimming` after barcode extraction. Pairs whose genomic mate is
+empty after fixed trimming are dropped.
+
 The main FASTQ options are:
 
 | Setting | Default | Purpose |

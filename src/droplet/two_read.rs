@@ -582,6 +582,7 @@ pub(crate) fn feeder<W: Write>(
     let mut reader = PairedFastqReader::open(index_dir, chunk)?;
     let mut out = BufWriter::with_capacity(1024 * 1024, output);
     let mut stats = Stats::default();
+    let trim = &c.additional_trimming;
     while let Some(pair) = reader.next_pair()? {
         if cancel.load(Ordering::Relaxed) {
             bail!("FASTQ stream cancelled")
@@ -589,11 +590,47 @@ pub(crate) fn feeder<W: Write>(
         let call = matcher.classify(&pair.seq2);
         record_stats(&mut stats, &call);
         let cb = call.cb.as_deref().unwrap_or(".");
+        if !c.fastp_enabled {
+            let Some(r1) = trim_bounds(
+                pair.seq1.len(),
+                trim.read1_five_prime_bases,
+                trim.read1_three_prime_bases,
+            ) else {
+                continue;
+            };
+            let Some(r2) = trim_bounds(
+                pair.seq2.len(),
+                trim.read2_five_prime_bases,
+                trim.read2_three_prime_bases,
+            ) else {
+                continue;
+            };
+            write_record(
+                &mut out,
+                cb,
+                &pair.name,
+                &pair.seq1[r1.clone()],
+                &pair.qual1[r1],
+            )?;
+            write_record(
+                &mut out,
+                cb,
+                &pair.name,
+                &pair.seq2[r2.clone()],
+                &pair.qual2[r2],
+            )?;
+            continue;
+        }
         write_record(&mut out, cb, &pair.name, &pair.seq1, &pair.qual1)?;
         write_record(&mut out, cb, &pair.name, &pair.seq2, &pair.qual2)?;
     }
     out.flush()?;
     Ok(stats)
+}
+
+fn trim_bounds(length: usize, front: usize, tail: usize) -> Option<std::ops::Range<usize>> {
+    let end = length.checked_sub(tail)?;
+    (front < end).then_some(front..end)
 }
 
 #[derive(Serialize)]

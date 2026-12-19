@@ -139,6 +139,14 @@ fn job_cpus(c: &Config, args: &SlurmOptions) -> Result<(usize, usize, usize)> {
         .threads_per_job
         .checked_add(1)
         .context("map CPU count overflow")?;
+    let map = map
+        .checked_add(
+            c.fastp
+                .as_ref()
+                .filter(|f| f.enabled)
+                .map_or(0, |f| f.threads + 1),
+        )
+        .context("fastp mapping CPU count overflow")?;
     let sort = c
         .resources
         .sort_threads
@@ -167,9 +175,9 @@ fn job_cpus(c: &Config, args: &SlurmOptions) -> Result<(usize, usize, usize)> {
     Ok(requested)
 }
 
-fn estimated_chunks(c: &align::FastqConfig) -> Result<usize> {
+fn estimated_chunks(c: &align::FastqConfig, filtered: bool) -> Result<usize> {
     if let Some(index) = &c.index_dir {
-        return align::validate_reusable_index(c, index);
+        return align::validate_reusable_index(c, index, filtered);
     }
     if let Some(chunks) = c.chunks {
         return Ok(chunks);
@@ -385,7 +393,7 @@ pub(crate) fn submit(
         .fastq
         .as_mut()
         .context("Slurm execution requires FASTQ input")?;
-    let chunks = estimated_chunks(fastq)?;
+    let chunks = estimated_chunks(fastq, c.fastp.as_ref().is_some_and(|f| f.enabled))?;
     if let Some(n) = args.max_parallel {
         if n == 0 {
             bail!("--max-parallel must be positive")

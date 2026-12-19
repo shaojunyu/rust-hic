@@ -7,7 +7,8 @@ pub(crate) mod rapidgzip;
 mod stream;
 pub(crate) use cli::main;
 pub(crate) use stream::{
-    open_chunk_input, stream_paired, stream_split, FastqPair, PairedFastqReader,
+    forward_interleaved, open_chunk_input, sample_pairs, split_interleaved, stream_paired,
+    stream_paired_with_threads, stream_split, FastqPair, InterleavedFastq, PairedFastqReader,
 };
 mod sparse;
 use anyhow::{bail, Context, Result};

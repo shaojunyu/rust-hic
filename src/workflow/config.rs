@@ -73,6 +73,8 @@ pub(crate) struct Config {
     pub(crate) input_pairs: Vec<PathBuf>,
     #[serde(default)]
     pub(crate) fastq: Option<align::FastqConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fastp: Option<super::fastp::Config>,
     #[serde(default)]
     pub(crate) input_sorted: bool,
     pub(crate) output_dir: PathBuf,

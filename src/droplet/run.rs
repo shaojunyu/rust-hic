@@ -18,7 +18,7 @@ use std::{
 };
 
 use crate::{
-    fastq_index::stream_split,
+    fastq_index::{stream_paired_with_threads, stream_split},
     mapping::{bam, sam},
     stage::{stage_command, Stage},
 };
@@ -86,7 +86,9 @@ pub(crate) fn run(
         println!("  Reference: {}", c.reference.display());
         println!("  Index: {}", c.aligner_index.display());
         println!("  Aligner: {}", c.aligner_executable.display());
-        println!("  fastp: {}", c.fastp_executable.display());
+        if c.fastp_enabled {
+            println!("  fastp: {}", c.fastp_executable.display());
+        }
         if !c.is_two_read() {
             println!(
                 "  Barcode: slice {}:{} orientation {} max_mismatch {}",
@@ -115,6 +117,10 @@ pub(crate) fn run(
 
     let index_dir = index::ensure_index(&c, &logs.join("fastq-index.log"))?;
     let manifest = IndexManifest::load(&index_dir)?;
+    if !barcode_preprocessing_only && c.fastp_enabled {
+        let detected = raw_qc(&c, &index_dir, &logs)?;
+        c.detected_adapters = [detected.read1, detected.read2];
+    }
     let sidecar_dir = c.scratch().join("barcodes");
     if c.is_two_read() {
         let chosen = two_read::resolve_orientation(&c, &index_dir)?;
@@ -225,6 +231,24 @@ pub(crate) fn run(
         results
     };
     finish_pipeline(&c, started, &results, keep_bam)
+}
+
+pub(crate) fn raw_qc(
+    c: &DropletConfig,
+    index: &Path,
+    logs: &Path,
+) -> Result<crate::workflow::fastp::DetectedAdapters> {
+    let scratch = c.scratch();
+    fs::create_dir_all(&scratch)?;
+    crate::workflow::fastp::raw_qc(
+        &c.fastp_executable,
+        index,
+        &scratch,
+        logs,
+        !c.is_two_read() && c.barcode_mode() != "none",
+        c.detect_adapter_for_pe,
+        c.adapters(),
+    )
 }
 
 /// Create the run directories and record the resolved configuration.
@@ -610,63 +634,72 @@ pub(crate) fn align_chunk(
 
     let fastp_r1 = dir.join("fastp_read1.fifo");
     let fastp_r3 = dir.join("fastp_read3.fifo");
-    if !two_read {
-        for path in [&fastp_r1, &fastp_r3] {
-            let _ = fs::remove_file(path);
-            fifo(path)?;
-        }
-    }
-    let mut fastp_command = Command::new(&c.fastp_executable);
-    if two_read {
-        fastp_command
-            .arg("--stdin")
-            .arg("--interleaved_in")
-            .arg("--stdout");
-        let trim = &c.additional_trimming;
-        for (flag, value) in [
-            ("--trim_front1", trim.read1_five_prime_bases),
-            ("--trim_front2", trim.read2_five_prime_bases),
-            ("--trim_tail1", trim.read1_three_prime_bases),
-            ("--trim_tail2", trim.read2_three_prime_bases),
-        ] {
-            fastp_command.arg(flag).arg(value.to_string());
-        }
-    } else {
-        fastp_command
-            .arg("-i")
-            .arg(&fastp_r1)
-            .arg("-I")
-            .arg(&fastp_r3)
-            .arg("--stdout");
-    }
-    fastp_command
-        .arg("--adapter_sequence")
-        .arg(&c.adapter)
-        .arg("--adapter_sequence_r2")
-        .arg(&c.adapter)
-        .arg("-w")
-        .arg(c.fastp_threads.to_string())
-        .arg("--json")
-        .arg(logs.join(format!("fastp-{chunk:04}.json")))
-        .arg("--html")
-        .arg(logs.join(format!("fastp-{chunk:04}.html")));
-    let mut fastp = fastp_command
-        .stdin(if two_read {
-            Stdio::piped()
-        } else {
-            Stdio::null()
+    let mut fastp = if c.fastp_enabled {
+        Some({
+            if !two_read {
+                for path in [&fastp_r1, &fastp_r3] {
+                    let _ = fs::remove_file(path);
+                    fifo(path)?;
+                }
+            }
+            let mut fastp_command = Command::new(&c.fastp_executable);
+            if two_read {
+                fastp_command
+                    .arg("--stdin")
+                    .arg("--interleaved_in")
+                    .arg("--stdout");
+                let trim = &c.additional_trimming;
+                for (flag, value) in [
+                    ("--trim_front1", trim.read1_five_prime_bases),
+                    ("--trim_front2", trim.read2_five_prime_bases),
+                    ("--trim_tail1", trim.read1_three_prime_bases),
+                    ("--trim_tail2", trim.read2_three_prime_bases),
+                ] {
+                    fastp_command.arg(flag).arg(value.to_string());
+                }
+            } else {
+                fastp_command
+                    .arg("-i")
+                    .arg(&fastp_r1)
+                    .arg("-I")
+                    .arg(&fastp_r3)
+                    .arg("--stdout");
+            }
+            let [read1, read2] = c.adapters();
+            for (flag, sequence) in [
+                ("--adapter_sequence", read1),
+                ("--adapter_sequence_r2", read2.or_else(|| read1.map(|_| ""))),
+            ] {
+                if let Some(sequence) = sequence {
+                    fastp_command.arg(flag).arg(sequence);
+                }
+            }
+            fastp_command
+                .arg("-w")
+                .arg(c.fastp_threads.to_string())
+                .arg("--json")
+                .arg(logs.join(format!("fastp-{chunk:04}.json")))
+                .arg("--html")
+                .arg(logs.join(format!("fastp-{chunk:04}.html")));
+            fastp_command
+                .stdin(if two_read {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(File::create(
+                    logs.join(format!("fastp-{chunk:04}.log")),
+                )?))
+                .spawn()
+                .context("start fastp")?
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(File::create(
-            logs.join(format!("fastp-{chunk:04}.log")),
-        )?))
-        .spawn()
-        .context("start fastp")?;
-    let fastp_stdout = fastp.stdout.take().context("capture fastp stdout")?;
-    let fastp_stdin = if two_read {
-        Some(fastp.stdin.take().context("capture fastp stdin")?)
     } else {
         None
+    };
+    let aligner_stdin = match &mut fastp {
+        Some(child) => Stdio::from(child.stdout.take().context("capture fastp stdout")?),
+        None => Stdio::piped(),
     };
 
     let mut bwa_command = Command::new(&c.aligner_executable);
@@ -680,13 +713,19 @@ pub(crate) fn align_chunk(
         .args(["-t", &c.threads_per_job.to_string()])
         .arg(&c.aligner_index)
         .arg("-")
-        .stdin(Stdio::from(fastp_stdout))
+        .stdin(aligner_stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::from(File::create(
             logs.join(format!("bwa-{chunk:04}.log")),
         )?))
         .spawn()
-        .context("start aligner")?;
+        .context("start aligner")
+        .inspect_err(|_| {
+            if let Some(child) = &mut fastp {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })?;
     let sam_output = bwa.stdout.take().context("capture aligner SAM")?;
 
     let (bam_reader, bam_writer) = UnixStream::pair()?;
@@ -723,9 +762,13 @@ pub(crate) fn align_chunk(
 
     let cancel_fastq_reader = std::sync::Arc::clone(&cancel);
     let index_dir_thread = index_dir.to_path_buf();
+    let fastq_stdin = match &mut fastp {
+        Some(child) => child.stdin.take(),
+        None => bwa.stdin.take(),
+    };
     let feeder = if two_read {
         let c_feed = c.clone();
-        let stdin = fastp_stdin.context("two-read fastp stdin")?;
+        let stdin = fastq_stdin.context("two-read FASTQ input pipe")?;
         thread::spawn(move || -> Result<(u64, Option<two_read::Stats>)> {
             let stats = two_read::feeder(
                 &c_feed,
@@ -736,6 +779,18 @@ pub(crate) fn align_chunk(
             )?;
             let pairs = stats.total;
             Ok((pairs, Some(stats)))
+        })
+    } else if let Some(stdin) = fastq_stdin {
+        let reader_threads = c.fastq_reader_threads;
+        thread::spawn(move || -> Result<(u64, Option<two_read::Stats>)> {
+            let pairs = stream_paired_with_threads(
+                &index_dir_thread,
+                chunk,
+                stdin,
+                &cancel_fastq_reader,
+                reader_threads,
+            )?;
+            Ok((pairs, None))
         })
     } else {
         let r1 = fastp_r1.clone();
@@ -764,7 +819,9 @@ pub(crate) fn align_chunk(
     );
     if stamper_result.is_err() {
         cancel.store(true, Ordering::Release);
-        let _ = fastp.kill();
+        if let Some(child) = &mut fastp {
+            let _ = child.kill();
+        }
         let _ = bwa.kill();
     }
     let feeder_result = feeder
@@ -780,7 +837,10 @@ pub(crate) fn align_chunk(
     let pairs_result = pairs_thread
         .join()
         .unwrap_or_else(|_| Err(anyhow::anyhow!("pairs parser thread panicked")));
-    let fastp_status = fastp.wait().context("wait for fastp")?;
+    let fastp_status = fastp
+        .map(|mut child| child.wait())
+        .transpose()
+        .context("wait for fastp")?;
     let bwa_status = bwa.wait().context("wait for bwa-mem3")?;
     // Preserve input validation errors instead of hiding them behind a child
     // process failing after the feeder closes its pipes early.
@@ -788,8 +848,8 @@ pub(crate) fn align_chunk(
         Err(e) if stamper_result.is_ok() => bail!("stream R1/mate: {e:#}"),
         _ => {}
     }
-    if !fastp_status.success() {
-        bail!("fastp failed: {fastp_status}")
+    if let Some(status) = fastp_status.filter(|status| !status.success()) {
+        bail!("fastp failed: {status}")
     }
     if !bwa_status.success() {
         bail!("bwa-mem3 failed: {bwa_status}")

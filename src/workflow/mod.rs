@@ -2,6 +2,7 @@
 mod chunks;
 pub(crate) mod config;
 pub(crate) mod digest;
+pub(crate) mod fastp;
 pub(crate) mod layout;
 pub(crate) mod pairix;
 pub(crate) mod preflight;
@@ -195,8 +196,15 @@ pub(crate) fn run_config(
                 &layout.log("fastq-index"),
                 false,
                 false,
+                c.fastp.as_ref().is_some_and(|f| f.enabled),
             )?;
             log(&layout.logs(), "fastq_index_done", started)?;
+            if let Some(fastp) = c.fastp.as_mut().filter(|f| f.enabled) {
+                log(&layout.logs(), "fastp_raw_qc_start", started)?;
+                let detected = fastp.raw_qc(&idx, &work, &layout.logs())?;
+                *fastp = fastp.with_detected(detected);
+                log(&layout.logs(), "fastp_raw_qc_done", started)?;
+            }
             let sorted = chunks::map_and_prepare(
                 &c,
                 c.fastq.as_ref().context("missing FASTQ configuration")?,

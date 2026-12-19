@@ -8,6 +8,23 @@ pub(crate) mod run;
 use clap::{builder::StyledStr, Args, Parser, Subcommand};
 use std::{fmt::Write, path::PathBuf};
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum ConfigProtocol {
+    Droplet,
+    GageSeq,
+    SpatialAtacHic,
+}
+
+impl ConfigProtocol {
+    pub(crate) fn template(self) -> &'static [u8] {
+        match self {
+            Self::Droplet => include_bytes!("../../docs/example.droplet.yaml"),
+            Self::GageSeq => include_bytes!("../../docs/example.gage-seq.yaml"),
+            Self::SpatialAtacHic => include_bytes!("../../docs/example.spatial-atac-hic.yaml"),
+        }
+    }
+}
+
 fn push_help_heading(help: &mut StyledStr, heading: &str) {
     let styles = clap::builder::styling::Styles::styled();
     let style = styles.get_header();
@@ -61,7 +78,8 @@ pub(crate) enum Command {
             "",
             concat!(
                 "  rust-hic example-config --minimal > config.yaml\n",
-                "  rust-hic example-config > config-full.yaml"
+                "  rust-hic example-config > config-full.yaml\n",
+                "  rust-hic example-config --protocol spatial-atac-hic > spatial.yaml"
             )
         )
     )]
@@ -69,6 +87,9 @@ pub(crate) enum Command {
         /// Print only required settings; omit to show all YAML settings.
         #[arg(long)]
         minimal: bool,
+        /// Print a compact template for a single-cell or spatial protocol.
+        #[arg(long, value_enum, conflicts_with = "minimal")]
+        protocol: Option<ConfigProtocol>,
     },
     /// Run the pipeline locally or submit it to Slurm.
     Run(Box<run::RunArgs>),

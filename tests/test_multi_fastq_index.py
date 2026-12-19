@@ -128,10 +128,28 @@ class MultiFastqIndex(unittest.TestCase):
             (p / 'chrom.sizes').write_text('chr1\t4\n')
             (p / 'whitelist').write_text('AAAAAAAAAAAAAAAA\n')
             fastp = p / 'fastp'
-            fastp.write_text('#!/usr/bin/env python3\nimport sys\n'
-                             'a = open(sys.argv[sys.argv.index("-i") + 1], "rb")\n'
-                             'b = open(sys.argv[sys.argv.index("-I") + 1], "rb")\n'
-                             'a.read(); b.read()\n')
+            fastp.write_text("""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+def value(flag):
+    return args[args.index(flag) + 1]
+if '--in1' in args:
+    inputs = [pathlib.Path(value('--in1')).read_bytes().splitlines()]
+    if '--in2' in args:
+        inputs.append(pathlib.Path(value('--in2')).read_bytes().splitlines())
+    assert all(rows[0].startswith(b'@read') and not rows[0].startswith(b'@CB=') for rows in inputs)
+    pathlib.Path(value('--json')).write_text(json.dumps({'adapter_cutting': {
+        'read1_adapter_sequence': 'AGATCGGAAGAGCAC',
+        'read2_adapter_sequence': 'unspecified',
+    }}))
+elif '--stdin' in args:
+    assert value('--adapter_sequence') == 'AGATCGGAAGAGCAC'
+    assert value('--adapter_sequence_r2') == ''
+    sys.stdout.buffer.write(sys.stdin.buffer.read())
+else:
+    with open(value('-i'), 'rb') as a, open(value('-I'), 'rb') as b:
+        a.read(); b.read()
+""")
             fastp.chmod(0o755)
             aligner = p / 'bwa-mem3'
             aligner.write_text('#!/bin/sh\ncat >/dev/null\nprintf "@HD\\tVN:1.6\\n"\n')
@@ -206,6 +224,8 @@ matrix:
                     result = run(BIN, 'run', run_config, '--keep-pairs')
                     self.assertEqual(result.returncode, 0, result.stderr.decode())
                     self.assertEqual(json.loads((output / 'status.json').read_text())['pairs'], 1)
+                    self.assertTrue((output / 'logs/fastp-raw.json').is_file())
+                    self.assertEqual((output / 'logs/fastp-raw-barcode.json').exists(), mode != 'none')
                     rows = (output / 'pairs' / 'test.pairs').read_text().splitlines()
                     pairs = [row.split('\t') for row in rows if not row.startswith('#')]
                     expected = '.' if mode == 'none' else 'AAAAAAAAAAAAAAAA'
@@ -235,7 +255,6 @@ matrix:
                              (p / 'none' / 'pairs' / 'test.pairs').read_bytes())
 
             # Two-read layouts derive the barcode from the second genomic input.
-            fastp.write_text('#!/bin/sh\ncat\n')
             aligner.write_text(aligner.read_text().replace(
                 'sys.stdin.buffer.read()', 'assert b"@CB=AAAAAAAAAAAAAAAA;read000000" in sys.stdin.buffer.read()'
             ).replace('print("read000000', 'print("CB=AAAAAAAAAAAAAAAA;read000000'))
@@ -248,6 +267,7 @@ reference: {ref}
 aligner_index: {ref}
 aligner_executable: {aligner}
 fastp_executable: {fastp}
+detect_adapter_for_pe: true
 chromsizes: {p / 'chrom.sizes'}
 output_dir: {output}
 prefix: test
@@ -270,6 +290,25 @@ matrix:
             self.assertEqual(result.returncode, 0, result.stderr.decode())
             with h5py.File(output / 'matrix' / 'test.scool') as scool:
                 self.assertEqual(list(scool['cells']), ['AAAAAAAAAAAAAAAA'])
+
+            # Fixed protocol trimming still happens when fastp is unavailable.
+            aligner.write_text(aligner.read_text().replace(
+                'assert b"@CB=AAAAAAAAAAAAAAAA;read000000" in sys.stdin.buffer.read()',
+                'reads = sys.stdin.buffer.read().splitlines()\n'
+                'assert reads[0] == b"@CB=AAAAAAAAAAAAAAAA;read000000"\n'
+                'assert len(reads[5]) == len(reads[7]) == 19'
+            ))
+            disabled = p / 'two-read-no-fastp'
+            run_config.write_text(run_config.read_text()
+                                  .replace(str(output), str(disabled))
+                                  .replace(str(fastp), str(p / 'missing-fastp'))
+                                  + '\nfastp_enabled: false\nadditional_trimming:\n'
+                                    '  read2_five_prime_bases: 1\n')
+            result = run(BIN, 'run', run_config, '--keep-pairs')
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertFalse(list((disabled / 'logs').glob('fastp*')))
+            self.assertEqual((disabled / 'pairs/test.pairs').read_bytes(),
+                             (output / 'pairs/test.pairs').read_bytes())
 
 
 if __name__ == '__main__':

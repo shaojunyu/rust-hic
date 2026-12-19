@@ -42,6 +42,17 @@ fastq:
     max_molecule_size: 750
     max_inter_align_gap: 20
 
+# Optional bulk FASTQ preprocessing in each indexed chunk. Omit this block or set
+# enabled: false to skip fastp. The executable defaults to fastp on PATH.
+# fastp:
+#   enabled: true
+#   executable: /path/to/fastp
+#   threads: 4
+#   length_required: 30
+#   detect_adapter_for_pe: true  # Detect once from a sample after indexing.
+#   adapter_sequence: AGATCGGAAGAGC
+#   adapter_sequence_r2: AGATCGGAAGAGC
+
 # To start from uncompressed pairs, remove the entire fastq block instead:
 # input_pairs: [sample1.pairs, sample2.pairs]
 input_sorted: false  # Set true only for already-sorted pairs input.
