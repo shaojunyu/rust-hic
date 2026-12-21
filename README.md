@@ -51,5 +51,5 @@ before enabling it for your experiment.
 
 ## License
 
-Project code is licensed under the [MIT License](LICENSE). Third-party
-components retain their own licenses and copyright notices.
+Project code is distributed under the [MITNC-1.0 source-available license](LICENSE).
+Third-party components are distributed under their respective licenses.
